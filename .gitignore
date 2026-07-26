@@ -1,0 +1,17 @@
+backend/target/
+backend/data/
+.env
+.env.*
+
+# databases
+*.db
+*.db-shm
+*.db-wal
+
+# node
+node_modules/
+.next/
+*.tsbuildinfo
+
+# misc
+.DS_Store
