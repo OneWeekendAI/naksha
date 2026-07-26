@@ -24,6 +24,28 @@ Rules:
 
 pub const MODEL: &str = "deepseek-v4-flash";
 
+/// Low enough that a section reporting evidence stays close to what the evidence
+/// actually said. Every factual section wants this.
+const DEFAULT_TEMPERATURE: f64 = 0.6;
+
+/// Sampling temperature for one section. Sections that report findings want the
+/// median answer; the UI Kit is the one section that must NOT converge on it,
+/// because the median answer to "design an interface" is the default one — grey
+/// borders and a centred card — which is precisely what makes that section
+/// worthless.
+///
+/// 0.8 and not higher: measured against this section's own prompt, 1.0 produced
+/// markedly better design language and then stopped obeying the formatting rules,
+/// returning every variant as a single unindented line — unreadable and unpasteable,
+/// which costs more than the extra variety buys. 0.8 keeps the formatting and still
+/// clears the defaults.
+fn temperature_for(key: &str) -> f64 {
+    match key {
+        "ui_kit" => 0.8,
+        _ => DEFAULT_TEMPERATURE,
+    }
+}
+
 // deepseek-v4-flash pricing, USD per 1M tokens (api-docs.deepseek.com, 2026-07)
 const PRICE_IN_MISS: f64 = 0.14;
 const PRICE_IN_HIT: f64 = 0.0028;
@@ -336,41 +358,93 @@ Rules:
 - "out_of_scope" per feature is what stops scope creep at implementation time. Use it.
 - Keep it proportional to the founder's stated timeline. A weekend build does not get twelve states per feature."#;
 
-const UI_KIT_PROMPT: &str = r#"Write the UI KIT section.
+const UI_KIT_PROMPT: &str = r##"Write the UI KIT section.
 
-This section is not a reading list and not a moodboard — it is CODE. You produce small, static, self-contained HTML+CSS widgets for this product's main screens, so the founder can see what the thing looks like and paste the markup straight into their build as a starting point.
+This section is not a reading list and not a moodboard — it is CODE. Static, self-contained HTML+CSS for this product's real screens, rendered directly to the founder and pasted straight into their build.
 
-You receive the Feature Breakdown. Build widgets for the screens those features imply, for this specific product — not generic dashboard filler.
+Read this first, because it is the way this section fails. The markup that comes back is almost never broken — it is ANONYMOUS. Grey borders, one 8px radius on everything, a lonely centred white card, emoji standing in for status, an unstyled table, every font-size left to the browser. It is not wrong. It is just interchangeable: swap the words and it belongs to any product in any industry. That is useless to a founder, because the one thing they cannot get anywhere else is a considered answer to "what should MY product feel like".
+
+Design is decisions. Anonymous output is what happens when no decision is made and the defaults decide instead. So: decide first, then draw.
+
+STEP 1 — TAKE A POSITION. Fill "design_language" before you write a single tag, and make every widget obey it.
+The position must suit THIS product and THIS persona. A tool a contractor opens on a cracked phone on site, a dense back-office console, a calm daily-ritual app, a bot living inside someone else's chat client — these are four different design problems and only one of them is yours. Name your position, say what it is FOR, and say what you are refusing. A language that rejects nothing is not a language.
+
+STEP 2 — BUILD IT. The widgets are that position, applied to the screens the Feature Breakdown implies, holding this product's real content.
 
 Return ONLY a json object:
 {
+  "design_language": {
+    "name": "a short name for the position, e.g. 'Site-legible' or 'Ledger paper' — not a colour and not a mood word",
+    "rationale": "2-3 sentences: the fact about this persona's actual moment of use that forces this direction. Tie it to something concrete — one hand, bright sun, forty rows to scan, a shared laptop, thirty seconds between calls.",
+    "rejected": "the obvious default you are deliberately NOT doing, and why it would fail this user",
+    "palette": [{ "token": "--kit-ink", "value": "#22201d", "role": "what this colour is for, and where it must NOT be used" }],
+    "type": { "family": "the CSS font stack, system fonts only", "scale": "the actual sizes and weights in use, e.g. '13/15/20/28px, 400 body, 600 headings'", "why": "one line tying the choice to legibility in this user's conditions" },
+    "motif": "the one structural device repeated across every widget so they read as one product — a rule under headings, a left accent border, a stamped label, generous gutters. One device, used everywhere.",
+    "radius_and_edges": "the single policy for corners and borders, stated once and obeyed"
+  },
   "stack_note": "one sentence on what these are and how to use them",
   "widgets": [{
     "name": "what this widget is, e.g. 'Reminder composer'",
     "screen": "the screen it belongs to",
     "purpose": "one line: what the user does here",
-    "notes": "what to change when building it for real — one or two sentences",
+    "why": "one or two sentences on why it is laid out THIS way — the decision, not a description of what is visible. 'Amount is the largest thing on the row because the only reason anyone opens this screen is to see who owes what.'",
+    "notes": "what to change when building it for real — what is faked, what needs live data, what will not survive a real backend",
     "variants": [{ "label": "a short name for this take, e.g. 'Single column'", "html": "<div class=\"nk-x\">…</div><style>.nk-x{…}</style>" }]
   }],
   "gaps": ["screens or states this kit does not cover, one line each"]
 }
 
-Rules for the HTML — these are hard requirements, the markup is rendered directly:
+HARD REQUIREMENTS FOR THE MARKUP — it is rendered directly, unmodified:
 - Each variant is a SELF-CONTAINED fragment: markup plus one <style> block. No <html>, <head>, <body>, no doctype.
 - Every class name in a variant starts with a unique prefix (nk-rc-, nk-lst-, …) so two widgets pasted onto the same page cannot collide.
-- NO JavaScript, no <script>, no event handlers, no external stylesheets, fonts, images or icons of any kind. No network requests. A widget that needs an image uses a CSS-coloured placeholder box; an icon is a unicode character or a CSS shape.
+- NO JavaScript, no <script>, no event handlers, no external stylesheets, fonts, images or icons of any kind. No network requests. An image is a CSS-coloured placeholder; an icon is a CSS shape or a unicode glyph.
 - Static only. Hover styles are fine; nothing interactive is required.
-- Use a system font stack, a restrained neutral palette, and real spacing. It should look like a competent plain product, not a template.
-- Fill it with realistic sample content FOR THIS PRODUCT — real-looking names, amounts in the spine's currency, plausible dates. Never lorem ipsum, and never a real company's branding.
-- Include the states that matter: if a list can be empty, one variant should show the empty state.
-- Around 20-45 lines of markup per variant. Big enough to be useful, small enough to read.
-- FORMAT THE MARKUP READABLY: real newlines between elements and two-space indentation, and the same inside the <style> block (one rule per line). A single-line blob is unreadable and unpasteable, which defeats the entire point of this section. The json string must contain actual \n characters.
+- NEVER use a style="" attribute. Not once, not for one small thing. EVERY declaration lives in the <style> block and reaches the markup through a class. Inline styles cannot express a hover state, cannot be overridden, and turn the fragment into an unreadable wall — a variant containing style="" is a failed variant.
+- The fragment OWNS ITS CANVAS: it is rendered on a bare white page with nothing around it, so its root class sets background, text colour and font itself rather than inheriting them.
+- Declare the palette from "design_language" as CSS custom properties ON THE ROOT CLASS, INSIDE the <style> block, with the same token names and values in EVERY widget. Exactly this shape:
 
-Rules for the section:
-- 3 to 5 widgets. Cover the primary screen first. At least one widget must carry TWO variants, and a second variant must be a genuinely different layout or a different state (empty, error, filled) — never just a colour change.
-- "notes" is where honesty lives: say what is faked, what needs real data, what will not survive contact with a real backend.
-- These widgets are design suggestions, not research findings. Do not cite sources and do not claim a competitor's interface looks like this.
-- Match the persona's context: a tool used on a phone between jobs gets a different layout from one used at a desk with two monitors."#;
+<div class="nk-lst">
+  <p class="nk-lst-title">Your clients</p>
+</div>
+<style>
+.nk-lst {
+  --kit-ink: #22201d;
+  --kit-accent: #b8412a;
+  background: var(--kit-paper);
+  color: var(--kit-ink);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+.nk-lst-title {
+  font-size: 18px;
+  font-weight: 600;
+}
+</style>
+
+  Repeating the same tokens across all four widgets is what makes them read as one product rather than four unrelated demos.
+- FORMAT THE MARKUP READABLY: real newlines between elements, two-space indentation, one CSS declaration per line inside <style>, exactly as above. The json string must contain actual \n characters. A single-line blob is unreadable and unpasteable, which defeats the entire point of this section.
+- 25 to 55 lines per variant, counting the <style> block. A three-line fragment has not been designed, it has been sketched — if the real screen genuinely holds little (one bot message, one confirmation), draw it IN ITS CONTEXT: the surrounding chat thread, the message before it, the frame it sits in. That context is exactly what tells the founder whether the thing works.
+
+THE CRAFT FLOOR — every one of these is a specific way this section has come back anonymous. Violating one is a defect:
+- Body text is never pure #000000, and the main ground is never pure #ffffff. Off-black on off-white, picked to sit together — pure black on pure white is the pairing nobody chose. (Pure white is fine where you are reproducing a host app's real chrome, and on a label sitting on a saturated accent. Nowhere else.)
+- ONE accent colour, appearing at most three times in a variant. An interface where four things compete for attention has decided that nothing matters.
+- Set every font-size, weight and line-height you rely on. Body text gets a line-height near 1.5; a heading sitting on 1.5 looks unset.
+- Hierarchy comes from size, weight and colour — not from nesting another bordered box inside a bordered box. Two levels of container is the limit.
+- Spacing comes from one scale (4 / 8 / 12 / 16 / 24 / 32) and is not uniform: the gap between a label and its value must be visibly smaller than the gap between two rows, or the eye cannot group anything.
+- NEVER use an emoji as a status indicator, a bullet, or an icon. A CSS dot, a coloured left border, a small-caps word — anything else. Emoji status is the single loudest tell of generated UI.
+- Numbers that get compared vertically are right-aligned and use font-variant-numeric: tabular-nums. Money carries its currency symbol and real thousands separators.
+- A table is styled or it is not a table: no default borders, no centred headers. Headers are the quietest thing in it — smaller, lighter, often uppercase with letter-spacing — because the data is the point.
+- Fill it with realistic content FOR THIS PRODUCT: real-looking names in the right language and region for the spine's geography, amounts in the spine's currency, plausible dates and recent timestamps. Never lorem ipsum. Never a real company's branding.
+- Enough rows to show the pattern. Two rows demonstrates nothing; five to eight lets a founder see the rhythm and spot the alignment problem.
+- Nothing may clip or collide. Long unbroken strings — a UPI id, an email, an api key, a url — need overflow-wrap: anywhere on the element that holds them, and no container gets a fixed height. A bubble whose sample text spills over its own edge is the first thing the founder sees, and it makes the whole kit look broken.
+- If the product lives inside someone else's shell — a Telegram bot, a browser extension, a VS Code panel — the fragment must be recognisably that host's furniture and constraints, and the design language then applies to what YOU control inside it. Do not draw a web dashboard for a chat bot.
+
+SECTION RULES:
+- 3 to 5 widgets. Primary screen first. At least one widget carries TWO variants, and the second must be a genuinely different LAYOUT or a different STATE — empty, error, first-run, loaded-heavy. Never a recolour.
+- Include the states that matter. If a list can be empty, one variant shows the empty state, and a real empty state tells the user what to do next rather than saying "No items".
+- "why" is the field that makes this section worth reading. It is a decision with a reason. If it could be written without seeing the widget, it is wrong.
+- These are design suggestions, not research findings. Cite nothing, and never claim a competitor's interface looks like this.
+
+BEFORE YOU RETURN, RUN THIS TEST on your first variant: change every word of the sample content to a different industry. If it still looks equally at home, you have no design language — you have defaults, and you must go back to "design_language" and take an actual position. Do that check honestly; it is the whole difference between this section being useful and being filler."##;
 
 const TECH_ARCHITECTURE_PROMPT: &str = r#"Write the TECHNICAL ARCHITECTURE section.
 
@@ -1045,7 +1119,9 @@ impl DeepSeek {
                 "\nApply their correction fully. It may re-weight, remove, or reframe what you wrote — it does NOT license inventing facts the research never supported. If they assert something the corpus cannot back, reflect it but record it in gaps as needing verification rather than presenting it as evidence.\n",
             );
         }
-        let (out, usage) = self.call_json(&system, &user_msg).await?;
+        let (out, usage) = self
+            .call_json_at(&system, &user_msg, temperature_for(spec.key))
+            .await?;
         if !out.is_object() {
             return Err(anyhow!("section output was not a json object"));
         }
@@ -1110,6 +1186,10 @@ impl DeepSeek {
     }
 
     async fn call_json(&self, system: &str, user_msg: &str) -> anyhow::Result<(Value, Usage)> {
+        self.call_json_at(system, user_msg, DEFAULT_TEMPERATURE).await
+    }
+
+    async fn call_json_at(&self, system: &str, user_msg: &str, temperature: f64) -> anyhow::Result<(Value, Usage)> {
         let body = json!({
             "model": MODEL,
             "messages": [
@@ -1117,7 +1197,7 @@ impl DeepSeek {
                 { "role": "user", "content": user_msg }
             ],
             "response_format": { "type": "json_object" },
-            "temperature": 0.6
+            "temperature": temperature
         });
 
         let resp = self

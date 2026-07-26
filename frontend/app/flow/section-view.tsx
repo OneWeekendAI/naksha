@@ -12,6 +12,10 @@ import type { SectionRow } from "@/lib/api";
  *  - string[]          → bullets
  *  - object[] with `support` → evidence rows (corpus vs assumption)
  *  - "gaps"            → pulled out and shown last, deliberately prominent
+ *
+ * Presentation is entirely tokens now: this used to carry its own greys
+ * and greens, which meant it read as a different application from the
+ * page around it and was unreadable in the dark theme.
  * ------------------------------------------------------------------ */
 
 const LABELS: Record<string, string> = {
@@ -66,6 +70,7 @@ const LABELS: Record<string, string> = {
   out_of_scope: "explicitly not included",
   build_order: "Build in this order",
   // ui kit
+  design_language: "The position this kit takes",
   stack_note: "What these are",
   widgets: "Widgets",
   // technical architecture
@@ -118,34 +123,31 @@ const LABELS: Record<string, string> = {
   what_happens_there: "what happens there",
   reachable_how: "how you'd reach them",
   step: "step",
-  action: "do this",
-  target: "gets you to",
-  effort: "effort",
-  kill_signal: "stop if",
-  channel: "channel",
   // validation plan
   riskiest_assumption: "The belief this all rests on",
   tests: "Cheap tests that could kill it",
-  order: "Which to run first",
-  before_writing_code: "Testable with no code at all",
-  unknowns_covered: "Every open question, and what tests it",
+  order: "Run them in this order",
+  before_writing_code: "Do this before writing code",
+  unknowns_covered: "Open questions, and what covers them",
   false_positives: "How these tests could tell you yes when the answer is no",
-  assumption: "attacks the belief that",
-  cost: "costs",
-  how_long: "time to an answer",
-  pass_looks_like: "build if",
-  fail_looks_like: "stop if",
-  decide: "on a fail, you",
-  unknown: "open question",
-  tested_by: "tested by",
+  target: "target",
+  effort: "effort",
+  kill_signal: "stop if",
+  assumption: "assumption",
+  cost: "cost",
+  how_long: "how long",
+  pass_looks_like: "pass",
+  fail_looks_like: "fail",
+  decide: "then decide",
+  tested_by: "covered by",
   // name & positioning
-  category: "The shelf a buyer looks on",
+  category: "The shelf a buyer files you on",
   positioning_statement: "Positioning",
-  one_liner: "Say this out loud",
-  elevator: "For the landing page",
+  one_liner: "One-liner",
+  elevator: "The paragraph for your landing page",
   names: "Candidate names",
-  against: "How this reads against the real competitors",
-  words_to_avoid: "Words that make you invisible",
+  against: "Positioned against",
+  words_to_avoid: "Words every incumbent already uses",
   kind: "kind",
   check: "verify before committing",
   competitor: "competitor",
@@ -205,7 +207,7 @@ const ORDERS: Record<string, string[]> = {
   pricing: ["model", "anchors", "recommendation", "reasoning", "willingness_signals", "what_is_free", "risks"],
   mvp_scope: ["scope_verdict", "features", "cut_features", "missing"],
   feature_breakdown: ["build_order", "features"],
-  ui_kit: ["stack_note", "widgets"],
+  ui_kit: ["design_language", "stack_note", "widgets"],
   tech_architecture: ["shape", "stack", "data_model", "integrations", "build_risks", "skip_for_now"],
   compliance: [
     "exposure",
@@ -323,7 +325,7 @@ function Hostname({ url }: { url: string }) {
       href={url}
       target="_blank"
       rel="noreferrer"
-      style={{ color: "#0645ad", textDecoration: "none", fontSize: 11 }}
+      className="font-mono text-[10px] text-[var(--info)] underline decoration-dotted underline-offset-2"
     >
       {host}
     </a>
@@ -344,44 +346,34 @@ function isCardList(v: unknown): v is Record<string, unknown>[] {
 }
 
 const VERDICT_COLOR: Record<string, string> = {
-  confirmed: "#060",
-  contradicted: "#a00",
-  unsupported: "#a60",
-  still_cut: "#666",
-  reconsider: "#a00",
+  confirmed: "var(--ok)",
+  contradicted: "var(--bad)",
+  unsupported: "var(--warn)",
+  still_cut: "var(--muted)",
+  reconsider: "var(--bad)",
   // compliance exposure, and the confidence attached to each obligation. "verify"
   // is deliberately the same amber as an assumption: it means nobody has checked it.
-  significant: "#a00",
-  moderate: "#a60",
-  minimal: "#060",
-  cited: "#060",
-  general: "#666",
-  verify: "#a60",
+  significant: "var(--bad)",
+  moderate: "var(--warn)",
+  minimal: "var(--ok)",
+  cited: "var(--ok)",
+  general: "var(--muted)",
+  verify: "var(--warn)",
   // launch strategy: which channel to actually spend the first month on.
-  primary: "#060",
-  later: "#666",
-  rejected: "#a00",
+  primary: "var(--ok)",
+  later: "var(--muted)",
+  rejected: "var(--bad)",
   // risks: severity. Ranking is the whole value of that section, so the rating has
   // to be readable at a glance rather than buried in a detail line.
-  critical: "#a00",
-  serious: "#a60",
-  survivable: "#666",
+  critical: "var(--bad)",
+  serious: "var(--warn)",
+  survivable: "var(--muted)",
 };
 
 function Verdict({ v }: { v: string }) {
   return (
-    <span
-      style={{
-        fontSize: 10,
-        fontWeight: 700,
-        color: VERDICT_COLOR[v] ?? "#666",
-        border: `1px solid ${VERDICT_COLOR[v] ?? "#666"}`,
-        padding: "1px 5px",
-        marginLeft: 8,
-        whiteSpace: "nowrap",
-      }}
-    >
-      {v.replace(/_/g, " ").toUpperCase()}
+    <span className="badge" style={{ color: VERDICT_COLOR[v] ?? "var(--muted)" }}>
+      {v.replace(/_/g, " ")}
     </span>
   );
 }
@@ -422,25 +414,23 @@ function Card({ e, sec }: { e: Record<string, unknown>; sec?: string }) {
     )
     .sort(([a], [b]) => rowRank(a) - rowRank(b));
   return (
-    <div style={{ border: "1px solid #e2e2e2", padding: "10px 12px", marginBottom: 10 }}>
+    <div className="card">
       {headKey && (
-        <div style={{ fontWeight: 700, lineHeight: 1.6, marginBottom: 6 }}>
+        <div className="brief mb-2 text-[1.02rem] leading-snug">
           {e[headKey] as string}
           {badge && <Verdict v={badge} />}
         </div>
       )}
       {rest.map(([k, val]) => (
-        <div key={k} style={{ marginBottom: 8 }}>
-          <div style={{ fontSize: 10, fontWeight: 700, color: "#888", letterSpacing: 0.3 }}>
-            {title(k, sec).toUpperCase()}
-          </div>
+        <div key={k} className="mb-2.5 last:mb-0">
+          <div className="field-label">{title(k, sec)}</div>
           {/* A launch step's `step` is a number, not a string — dropping it left the
               ordinal blank on an ordered list. */}
           {(typeof val === "string" || typeof val === "number") && (
-            <div style={{ lineHeight: 1.7, fontSize: 13 }}>{val}</div>
+            <div className="prose-serif text-[0.97rem]">{val}</div>
           )}
           {Array.isArray(val) && (
-            <ul style={{ paddingLeft: 18, margin: "2px 0 0", lineHeight: 1.7, fontSize: 13 }}>
+            <ul className="prose-serif ml-4 list-disc text-[0.97rem]">
               {val.map((x, i) => (
                 <li key={i}>{typeof x === "string" ? x : JSON.stringify(x)}</li>
               ))}
@@ -449,10 +439,76 @@ function Card({ e, sec }: { e: Record<string, unknown>; sec?: string }) {
         </div>
       ))}
       {urls.length > 0 && (
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div className="mt-2 flex flex-wrap gap-3">
           {urls.map((u) => (
             <Hostname key={u} url={u} />
           ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/// The position the kit commits to, before any markup. Rendered as the decision it
+/// is — name, the reason, what it refuses — with the palette shown as actual colour
+/// rather than a list of hex strings nobody can read. This block is what makes the
+/// widgets below legible as one product instead of four unrelated demos.
+function DesignLanguage({ d }: { d: Record<string, unknown> }) {
+  const palette = Array.isArray(d.palette) ? (d.palette as Record<string, string>[]) : [];
+  const type = (d.type ?? null) as Record<string, string> | null;
+  const lines: [string, unknown][] = [
+    ["motif", d.motif],
+    ["edges", d.radius_and_edges],
+  ];
+  return (
+    <div className="card">
+      {typeof d.name === "string" && (
+        <div className="brief mb-1.5 text-[1.08rem] leading-snug">{d.name}</div>
+      )}
+      {typeof d.rationale === "string" && <div className="prose-serif mb-3">{d.rationale}</div>}
+
+      {palette.length > 0 && (
+        <div className="mb-3 flex flex-wrap gap-3">
+          {palette.map((p, i) => (
+            <div key={i} className="min-w-[7.5rem]" title={p.role}>
+              <div
+                className="mb-1 h-8 w-full border border-[var(--rule)]"
+                style={{ background: p.value }}
+              />
+              <div className="stamp normal-case tracking-normal">{p.value}</div>
+              {/* A custom-property name is a code identifier — uppercasing it the way
+                  the stamp normally does turns it into something you cannot paste. */}
+              <div className="stamp normal-case tracking-normal text-[0.62rem]">{p.token}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {type && (
+        <div className="mb-2.5">
+          <div className="field-label">type</div>
+          <div className="prose-serif text-[0.97rem]">
+            {[type.family, type.scale].filter(Boolean).join(" · ")}
+            {type.why ? ` — ${type.why}` : ""}
+          </div>
+        </div>
+      )}
+
+      {lines.map(([label, val]) =>
+        typeof val === "string" ? (
+          <div key={label} className="mb-2.5">
+            <div className="field-label">{label}</div>
+            <div className="prose-serif text-[0.97rem]">{val}</div>
+          </div>
+        ) : null,
+      )}
+
+      {/* What it refuses is the half of a design position that is usually missing,
+          so it gets the accent rather than being buried as one more labelled line. */}
+      {typeof d.rejected === "string" && (
+        <div className="mt-3 border-l-2 border-[var(--oxide)] pl-3">
+          <div className="field-label">deliberately not doing</div>
+          <div className="prose-serif text-[0.97rem]">{d.rejected}</div>
         </div>
       )}
     </div>
@@ -470,27 +526,29 @@ function Widget({ w }: { w: Record<string, unknown> }) {
   if (!v) return null;
 
   return (
-    <div style={{ border: "1px solid #ddd", marginBottom: 22 }}>
-      <div style={{ borderBottom: "1px solid #eee", padding: "8px 10px", background: "#fafafa" }}>
-        <div style={{ fontWeight: 700 }}>{w.name as string}</div>
-        <div style={{ fontSize: 12, color: "#666", marginTop: 2 }}>
+    <div className="mb-6 border border-[var(--rule)]">
+      <div className="border-b border-[var(--rule-soft)] px-3 py-2.5">
+        <div className="brief text-[1.02rem]">{w.name as string}</div>
+        <div className="stamp mt-0.5">
           {w.screen as string} — {w.purpose as string}
         </div>
+        {/* The layout decision and its reason. Without it a widget is just a picture;
+            with it the founder can disagree with the thinking rather than the pixels. */}
+        {typeof w.why === "string" && (
+          <div className="prose-serif mt-1.5 text-[0.95rem]">{w.why}</div>
+        )}
       </div>
 
-      <div style={{ display: "flex", gap: 6, padding: "8px 10px", flexWrap: "wrap", alignItems: "center" }}>
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2">
         {variants.map((x, i) => (
           <button
             key={i}
             onClick={() => setActive(i)}
+            className="stamp border px-2 py-1 transition-colors"
             style={{
-              fontFamily: "inherit",
-              fontSize: 11,
-              padding: "3px 9px",
-              border: "1px solid #999",
-              background: i === active ? "#333" : "#fff",
-              color: i === active ? "#fff" : "#333",
-              cursor: "pointer",
+              borderColor: i === active ? "var(--ink)" : "var(--rule)",
+              background: i === active ? "var(--ink)" : "transparent",
+              color: i === active ? "var(--sheet)" : "var(--muted)",
             }}
           >
             {x.label}
@@ -498,49 +556,33 @@ function Widget({ w }: { w: Record<string, unknown> }) {
         ))}
         <button
           onClick={() => setShowCode((s) => !s)}
-          style={{
-            fontFamily: "inherit",
-            fontSize: 11,
-            padding: "3px 9px",
-            border: "1px solid #999",
-            background: "#fff",
-            cursor: "pointer",
-            marginLeft: "auto",
-          }}
+          className="stamp ml-auto border border-[var(--rule)] px-2 py-1 hover:text-[var(--oxide)]"
         >
-          {showCode ? "show preview" : "show code"}
+          {showCode ? "preview" : "code"}
         </button>
       </div>
 
       {showCode ? (
-        <pre
-          style={{
-            margin: 0,
-            padding: 12,
-            background: "#f7f7f7",
-            borderTop: "1px solid #eee",
-            fontSize: 11,
-            lineHeight: 1.6,
-            overflowX: "auto",
-            maxHeight: 460,
-          }}
-        >
-          {v.html}
-        </pre>
+        <pre className="paste max-h-[28rem] border-0 border-t border-[var(--rule-soft)]">{v.html}</pre>
       ) : (
         <iframe
           // sandbox="" is the whole security story: model-generated markup runs with
           // no scripts, no same-origin access and no network.
           sandbox=""
-          srcDoc={`<style>body{margin:0;padding:16px;background:#fff;font-family:system-ui,-apple-system,'Segoe UI',sans-serif}</style>${v.html}`}
+          // Only margin and breathing room are imposed. The fragment is instructed to
+          // own its canvas — background, colour and font — and forcing white here
+          // silently overrode any kit that committed to a warm or dark ground, which
+          // is most of what "take a design position" is supposed to produce.
+          srcDoc={`<style>html{background:#fff}body{margin:0;padding:16px}</style>${v.html}`}
           title={`${w.name as string} — ${v.label}`}
-          style={{ width: "100%", height: 440, border: "none", borderTop: "1px solid #eee", display: "block" }}
+          className="block w-full border-0 border-t border-[var(--rule-soft)]"
+          style={{ height: 440 }}
         />
       )}
 
       {typeof w.notes === "string" && (
-        <div style={{ borderTop: "1px solid #eee", padding: "8px 10px", fontSize: 12, color: "#555", lineHeight: 1.6 }}>
-          <b style={{ color: "#a60" }}>what is faked: </b>
+        <div className="border-t border-[var(--rule-soft)] px-3 py-2 text-[0.85rem] leading-relaxed text-[var(--ink-soft)]">
+          <b className="text-[var(--warn)]">what is faked: </b>
           {w.notes}
         </div>
       )}
@@ -557,20 +599,9 @@ function Widget({ w }: { w: Record<string, unknown> }) {
 function PasteBlock({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div style={{ border: "1px solid #333" }}>
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 10,
-          padding: "6px 10px",
-          borderBottom: "1px solid #eee",
-          background: "#fafafa",
-        }}
-      >
-        <span style={{ fontSize: 11, color: "#666" }}>
-          your first message to the coding agent
-        </span>
+    <div className="border border-[var(--ink)]">
+      <div className="flex items-center gap-3 border-b border-[var(--rule)] px-3 py-2">
+        <span className="stamp">your first message to the coding agent</span>
         <button
           onClick={() => {
             navigator.clipboard.writeText(text).then(
@@ -581,33 +612,16 @@ function PasteBlock({ text }: { text: string }) {
               () => setCopied(false),
             );
           }}
+          className="stamp ml-auto border px-2.5 py-1 transition-colors"
           style={{
-            fontFamily: "inherit",
-            fontSize: 11,
-            padding: "3px 9px",
-            border: "1px solid #999",
-            background: copied ? "#333" : "#fff",
-            color: copied ? "#fff" : "#333",
-            cursor: "pointer",
-            marginLeft: "auto",
+            borderColor: copied ? "var(--ok)" : "var(--rule)",
+            color: copied ? "var(--ok)" : "var(--muted)",
           }}
         >
           {copied ? "copied" : "copy"}
         </button>
       </div>
-      <pre
-        style={{
-          margin: 0,
-          padding: 12,
-          fontSize: 12.5,
-          lineHeight: 1.7,
-          whiteSpace: "pre-wrap",
-          wordBreak: "break-word",
-          fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-        }}
-      >
-        {text}
-      </pre>
+      <pre className="paste max-h-none border-0">{text}</pre>
     </div>
   );
 }
@@ -615,33 +629,36 @@ function PasteBlock({ text }: { text: string }) {
 function Field({ k, v, sec }: { k: string; v: unknown; sec?: string }) {
   if (v === null || v === undefined || (Array.isArray(v) && v.length === 0)) return null;
 
+  if (k === "design_language" && v && typeof v === "object" && !Array.isArray(v)) {
+    return (
+      <div className="mb-7">
+        <div className="field-label mb-1.5">{title(k, sec)}</div>
+        <DesignLanguage d={v as Record<string, unknown>} />
+      </div>
+    );
+  }
+
   if (k === "start" && typeof v === "string") {
     return (
-      <div style={{ marginBottom: 22 }}>
-        <div style={{ fontSize: 11, fontWeight: 700, color: "#666", letterSpacing: 0.4, marginBottom: 6 }}>
-          {title(k, sec).toUpperCase()}
-        </div>
+      <div className="mb-7">
+        <div className="field-label mb-2">{title(k, sec)}</div>
         <PasteBlock text={v} />
       </div>
     );
   }
 
   return (
-    <div style={{ marginBottom: 22 }}>
-      <div style={{ fontSize: 11, fontWeight: 700, color: "#666", letterSpacing: 0.4, marginBottom: 6 }}>
-        {title(k, sec).toUpperCase()}
-      </div>
+    <div className="mb-7">
+      <div className="field-label mb-1.5">{title(k, sec)}</div>
 
       {/* A one-word rating renders as a rating, not as a one-word paragraph. */}
       {typeof v === "string" &&
         (k === "exposure" ? (
-          <div>
-            <span style={{ marginLeft: -8 }}>
-              <Verdict v={v} />
-            </span>
+          <div className="-ml-2">
+            <Verdict v={v} />
           </div>
         ) : (
-          <div style={{ lineHeight: 1.75 }}>{v}</div>
+          <div className="prose-serif">{v}</div>
         ))}
 
       {isEvidenceList(v) && (
@@ -681,50 +698,47 @@ function Field({ k, v, sec }: { k: string; v: unknown; sec?: string }) {
             // verdict, severity does not replace the provenance — most risks are
             // reasoning, and that is worth seeing next to how bad they would be.
             const badge = verdict ?? (typeof e.severity === "string" ? e.severity : null);
-            const accent = verdict
-              ? (VERDICT_COLOR[verdict] ?? "#666")
-              : measured
-                ? "#05a"
-                : corpus
-                  ? "#080"
-                  : "#a60";
+            // The provenance mark is a single letter in the margin rather than a
+            // banner over every row: seventeen sections of "FROM RESEARCH" is noise,
+            // and the colour already carries the meaning.
+            const kind = verdict ? "verdict" : measured ? "measured" : corpus ? "corpus" : "assumption";
             return (
               <div
                 key={i}
-                style={{
-                  borderLeft: `3px solid ${accent}`,
-                  padding: "6px 0 6px 10px",
-                  marginBottom: 8,
-                  background: !verdict && !corpus && !measured ? "#fdfaf3" : "transparent",
-                }}
+                className="ev"
+                data-kind={kind}
+                style={verdict ? { borderLeftColor: VERDICT_COLOR[verdict] ?? "var(--muted)" } : undefined}
               >
-                <div
-                  style={{
-                    fontSize: 10,
-                    fontWeight: 700,
-                    color: measured ? "#05a" : corpus ? "#060" : "#a60",
-                    display: verdict ? "none" : "block",
-                  }}
-                >
-                  {measured
-                    ? "MEASURED — metered from real calls, not researched"
-                    : corpus
-                      ? "FROM RESEARCH"
-                      : "ASSUMPTION — not in the corpus"}
-                </div>
-                <div style={{ lineHeight: 1.7, fontWeight: detail.length > 0 ? 700 : 400 }}>
+                <div className="prose-serif text-[1rem] text-[var(--ink)]">
                   {text}
                   {price ? ` — ${price}` : ""}
                   {badge && <Verdict v={badge} />}
+                  {!verdict && (
+                    <span
+                      className="stamp ml-2 align-[2px]"
+                      style={{
+                        color: measured ? "var(--info)" : corpus ? "var(--ok)" : "var(--warn)",
+                      }}
+                      title={
+                        measured
+                          ? "metered from real calls"
+                          : corpus
+                            ? "cited from the research"
+                            : "reasoned, not found in the research"
+                      }
+                    >
+                      {measured ? "measured" : corpus ? "cited" : "reasoned"}
+                    </span>
+                  )}
                 </div>
                 {detail.map(([dk, dv]) => (
-                  <div key={dk} style={{ lineHeight: 1.7, fontSize: 13, marginTop: 2 }}>
-                    <span style={{ color: "#888", fontSize: 11 }}>{title(dk, sec)}: </span>
+                  <div key={dk} className="prose-serif text-[0.95rem]">
+                    <span className="stamp">{title(dk, sec)} </span>
                     {dv as string}
                   </div>
                 ))}
                 {urls.length > 0 && (
-                  <div style={{ marginTop: 3, display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <div className="mt-1 flex flex-wrap gap-3">
                     {urls.map((u) => (
                       <Hostname key={u} url={u} />
                     ))}
@@ -753,7 +767,7 @@ function Field({ k, v, sec }: { k: string; v: unknown; sec?: string }) {
       )}
 
       {k !== "widgets" && !isEvidenceList(v) && !isCardList(v) && Array.isArray(v) && (
-        <ul style={{ paddingLeft: 18, margin: 0, lineHeight: 1.75 }}>
+        <ul className="prose-serif ml-4 list-disc">
           {v.map((item, i) => (
             <li key={i}>{typeof item === "string" ? item : JSON.stringify(item)}</li>
           ))}
@@ -766,9 +780,9 @@ function Field({ k, v, sec }: { k: string; v: unknown; sec?: string }) {
 export function SectionView({ row }: { row: SectionRow }) {
   if (row.status === "failed") {
     return (
-      <div style={{ border: "1px solid #c00", background: "#fdf4f4", padding: 12, color: "#900" }}>
-        <b>This section failed to generate.</b>
-        <div style={{ marginTop: 6, fontSize: 12 }}>{row.error}</div>
+      <div className="border border-[var(--bad)] bg-[var(--bad-wash)] p-4">
+        <div className="brief text-[1.05rem] text-[var(--bad)]">This section failed to generate.</div>
+        <div className="stamp mt-1.5 normal-case tracking-normal">{row.error}</div>
       </div>
     );
   }
@@ -791,38 +805,27 @@ export function SectionView({ row }: { row: SectionRow }) {
 
   return (
     <div>
-      <div
-        style={{
-          border: "1px solid #ddd",
-          background: "#fafafa",
-          padding: "8px 10px",
-          marginBottom: 20,
-          fontSize: 12,
-          display: "flex",
-          gap: 16,
-          flexWrap: "wrap",
-        }}
-      >
-        <span>
-          revision <b>{row.revision}</b>
-        </span>
-        {/* Only sections that make claims get a provenance tally. The Prompt to Build
-            has plenty of rows — milestones, stack, data model — but not one of them
-            carries `support`, because it compiles sections that already did the
-            citing. "0 from research" over it would read as a shortfall rather than as
-            the design. */}
+      {/* Only sections that make claims get a provenance tally. The Prompt to Build
+          has plenty of rows — milestones, stack, data model — but not one of them
+          carries `support`, because it compiles sections that already did the
+          citing. "0 from research" over it would read as a shortfall rather than as
+          the design. */}
+      <div className="stamp mb-6 flex flex-wrap gap-x-5 gap-y-1">
+        <span>rev {row.revision}</span>
         {rows.some((e) => "support" in e || "confidence" in e) && (
-          <span style={{ color: "#060" }}>
-            {corpusCount} from research
+          <span style={{ color: "var(--ok)" }}>{corpusCount} cited</span>
+        )}
+        {assumeCount > 0 && (
+          <span style={{ color: "var(--warn)" }}>
+            {assumeCount} reasoned
           </span>
         )}
-        {assumeCount > 0 && <span style={{ color: "#a60" }}>{assumeCount} assumption{assumeCount === 1 ? "" : "s"}</span>}
-        {measuredCount > 0 && <span style={{ color: "#05a" }}>{measuredCount} measured</span>}
-        {verifyCount > 0 && (
-          <span style={{ color: "#a60" }}>{verifyCount} to verify with a professional</span>
-        )}
+        {measuredCount > 0 && <span style={{ color: "var(--info)" }}>{measuredCount} measured</span>}
+        {verifyCount > 0 && <span style={{ color: "var(--warn)" }}>{verifyCount} to verify</span>}
         {Array.isArray(gaps) && gaps.length > 0 && (
-          <span style={{ color: "#a00" }}>{gaps.length} open question{gaps.length === 1 ? "" : "s"}</span>
+          <span style={{ color: "var(--bad)" }}>
+            {gaps.length} open question{gaps.length === 1 ? "" : "s"}
+          </span>
         )}
       </div>
 
@@ -831,17 +834,17 @@ export function SectionView({ row }: { row: SectionRow }) {
       ))}
 
       {Array.isArray(gaps) && gaps.length > 0 && (
-        <div style={{ border: "1px solid #caa", background: "#fdf8f4", padding: "12px 14px", marginTop: 26 }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: "#a00", letterSpacing: 0.4, marginBottom: 8 }}>
-            {title("gaps", row.key).toUpperCase()}
+        <div className="mt-8 border-l-2 border-[var(--bad)] bg-[var(--bad-wash)] px-4 py-3.5">
+          <div className="field-label mb-2" style={{ color: "var(--bad)" }}>
+            {title("gaps", row.key)}
           </div>
-          <ul style={{ paddingLeft: 18, margin: 0, lineHeight: 1.75 }}>
+          <ul className="prose-serif ml-4 list-disc">
             {(gaps as string[]).map((g, i) => (
               <li key={i}>{g}</li>
             ))}
           </ul>
-          <div style={{ fontSize: 11, color: "#755", marginTop: 8 }}>
-            These are the honest holes. Treat them as the cheapest things to go and verify yourself.
+          <div className="stamp mt-3 normal-case tracking-normal">
+            The honest holes — the cheapest things to go and check yourself.
           </div>
         </div>
       )}
