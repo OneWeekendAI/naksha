@@ -602,7 +602,7 @@ async fn record_call(db: &sqlx::PgPool, project_id: &str, purpose: &str, u: &llm
     .bind(Uuid::new_v4().to_string())
     .bind(project_id)
     .bind(purpose)
-    .bind(llm::MODEL)
+    .bind(u.model)
     .bind(u.prompt_tokens)
     .bind(u.completion_tokens)
     .bind(u.total_tokens)

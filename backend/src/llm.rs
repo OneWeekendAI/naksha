@@ -24,6 +24,21 @@ Rules:
 
 pub const MODEL: &str = "deepseek-v4-flash";
 
+/// The one section that measurably benefits from the pro model. UI Kit is the
+/// only section where the goal is design distinctiveness rather than the median
+/// factual answer, and side-by-side runs (see scratchpad/ui_kit_ab.py) showed
+/// pro committing to a tighter design language — a real motif, a considered
+/// palette, semantic type roles — where flash reached for defaults. Every other
+/// section wants the median answer; sending them to pro is money burned.
+pub const MODEL_UI_KIT: &str = "deepseek-v4-pro";
+
+pub fn model_for(key: &str) -> &'static str {
+    match key {
+        "ui_kit" => MODEL_UI_KIT,
+        _ => MODEL,
+    }
+}
+
 /// Low enough that a section reporting evidence stays close to what the evidence
 /// actually said. Every factual section wants this.
 const DEFAULT_TEMPERATURE: f64 = 0.6;
@@ -46,24 +61,32 @@ fn temperature_for(key: &str) -> f64 {
     }
 }
 
-// deepseek-v4-flash pricing, USD per 1M tokens (api-docs.deepseek.com, 2026-07)
-const PRICE_IN_MISS: f64 = 0.14;
-const PRICE_IN_HIT: f64 = 0.0028;
-const PRICE_OUT: f64 = 0.28;
+// USD per 1M tokens (api-docs.deepseek.com, 2026-07).
+// Pro rates: verify against the live pricing page before shipping — placeholder
+// is 2× flash, which is a floor, not a measurement.
+struct Price { in_miss: f64, in_hit: f64, out: f64 }
+fn price_for(model: &str) -> Price {
+    match model {
+        "deepseek-v4-pro" => Price { in_miss: 0.28, in_hit: 0.0056, out: 0.56 },
+        _                 => Price { in_miss: 0.14, in_hit: 0.0028, out: 0.28 },
+    }
+}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Usage {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub total_tokens: i64,
     pub cache_hit_tokens: i64,
+    pub model: &'static str,
 }
 
 impl Usage {
     pub fn cost_usd(&self) -> f64 {
+        let p = price_for(self.model);
         let miss = (self.prompt_tokens - self.cache_hit_tokens).max(0) as f64;
-        (miss * PRICE_IN_MISS + self.cache_hit_tokens as f64 * PRICE_IN_HIT
-            + self.completion_tokens as f64 * PRICE_OUT)
+        (miss * p.in_miss + self.cache_hit_tokens as f64 * p.in_hit
+            + self.completion_tokens as f64 * p.out)
             / 1_000_000.0
     }
 }
@@ -1279,7 +1302,7 @@ impl DeepSeek {
             );
         }
         let (out, usage) = self
-            .call_json_at(&system, &user_msg, temperature_for(spec.key))
+            .call_json_at(&system, &user_msg, temperature_for(spec.key), model_for(spec.key))
             .await?;
         if !out.is_object() {
             return Err(anyhow!("section output was not a json object"));
@@ -1345,12 +1368,12 @@ impl DeepSeek {
     }
 
     async fn call_json(&self, system: &str, user_msg: &str) -> anyhow::Result<(Value, Usage)> {
-        self.call_json_at(system, user_msg, DEFAULT_TEMPERATURE).await
+        self.call_json_at(system, user_msg, DEFAULT_TEMPERATURE, MODEL).await
     }
 
-    async fn call_json_at(&self, system: &str, user_msg: &str, temperature: f64) -> anyhow::Result<(Value, Usage)> {
+    async fn call_json_at(&self, system: &str, user_msg: &str, temperature: f64, model: &'static str) -> anyhow::Result<(Value, Usage)> {
         let body = json!({
-            "model": MODEL,
+            "model": model,
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": user_msg }
@@ -1385,6 +1408,7 @@ impl DeepSeek {
             completion_tokens: u["completion_tokens"].as_i64().unwrap_or(0),
             total_tokens: u["total_tokens"].as_i64().unwrap_or(0),
             cache_hit_tokens: u["prompt_cache_hit_tokens"].as_i64().unwrap_or(0),
+            model,
         };
         Ok((out, usage))
     }
