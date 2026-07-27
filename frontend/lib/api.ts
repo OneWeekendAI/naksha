@@ -194,6 +194,82 @@ export type SectionRunResult = {
   evidence_answers: number;
 };
 
+/* ------------------------------------------------------------------ *
+ * Runs.
+ *
+ * Everything that calls a model or the network is a job, not a request:
+ * the POST returns 202 with a run id and the work happens elsewhere. So
+ * these endpoints report that the work *started*, and the only honest
+ * source of truth for whether it is still going is the server.
+ *
+ * That is deliberate rather than incidental. Progress held in React
+ * state is lost by a refresh and invisible to a second tab, while the
+ * job carries on regardless — the UI would say idle about a run that is
+ * very much alive.
+ * ------------------------------------------------------------------ */
+
+/** What a POST that starts a job actually returns. */
+export type Enqueued = { run_id: string; task: string; status: "queued" };
+
+/** Progress is merged in by whoever is doing the work, so its shape varies
+ *  by task: the collector publishes its queries, a section group counts
+ *  itself off. Anything reading it must treat every key as optional. */
+export type RunProgress = {
+  current?: string | null;
+  done?: number;
+  total?: number;
+  queries?: string[];
+  stats?: CollectStats;
+  result?: unknown;
+};
+
+export type RunRow = {
+  id: string;
+  task: string;
+  /** A `running` row past the staleness cutoff is reported as failed — a
+   *  container that is evicted never writes its own failure. */
+  status: "queued" | "running" | "done" | "failed";
+  progress: RunProgress | null;
+  error: string | null;
+  execution_name: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+export type RunsState = { active: RunRow | null; runs: RunRow[] };
+
+/* ------------------------------------------------------------------ *
+ * Adoptions.
+ *
+ * MVP Scope annotates the locked plan and never rewrites it, so what the
+ * research says is missing arrives as a proposal. Adopting one is the
+ * founder's act, recorded separately, which is what lets a feature spec
+ * later say where it came from.
+ * ------------------------------------------------------------------ */
+
+/** One of MVP Scope's `missing` entries — a suggestion, not yet a feature. */
+export type Recommendation = {
+  text: string;
+  /** How hard the research argues for it. "strong" means the corpus
+   *  contradicts shipping without it, not that it would be nice. */
+  strength?: "strong" | "worth_considering" | "optional";
+  because?: string;
+  support?: "corpus" | "assumption";
+  urls?: string[];
+};
+
+export type Adoption = {
+  id: string;
+  source_section: string;
+  text: string;
+  because: string | null;
+  strength: string | null;
+  adopted_at: string;
+};
+
+export type AdoptionsState = { adopted: Adoption[]; source: string };
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, {
     ...init,
@@ -228,19 +304,19 @@ export const api = {
     ),
   approve: (id: string) => req<{ locked_at: string }>(`/projects/${id}/approve`, { method: "POST" }),
   getProject: (id: string) => req<ProjectDetail>(`/projects/${id}`),
-  collect: (id: string) =>
-    req<{ run_id: string; queries: string[]; stats: CollectStats }>(
-      `/projects/${id}/collect`,
-      { method: "POST" },
-    ),
+  collect: (id: string) => req<Enqueued>(`/projects/${id}/collect`, { method: "POST" }),
   listPages: (id: string) => req<{ count: number; pages: PageRow[] }>(`/projects/${id}/pages`),
   getPage: (pageId: string) => req<PageDetail>(`/pages/${pageId}`),
-  vectorize: (id: string) => req<VectorizeStats>(`/projects/${id}/vectorize`, { method: "POST" }),
-  runResearch: (id: string) =>
-    req<{ questions: number; answers: ResearchAnswer[]; brief: Brief }>(
-      `/projects/${id}/research`,
-      { method: "POST" },
-    ),
+  vectorize: (id: string) => req<Enqueued>(`/projects/${id}/vectorize`, { method: "POST" }),
+  runResearch: (id: string) => req<Enqueued>(`/projects/${id}/research`, { method: "POST" }),
+  listRuns: (id: string) => req<RunsState>(`/projects/${id}/runs`),
+  listAdoptions: (id: string) => req<AdoptionsState>(`/projects/${id}/adoptions`),
+  /** Sends the whole set to keep — unticking is a POST without that text. */
+  setAdoptions: (id: string, texts: string[]) =>
+    req<AdoptionsState>(`/projects/${id}/adoptions`, {
+      method: "POST",
+      body: JSON.stringify({ texts }),
+    }),
   getResearch: (id: string) => req<ResearchState>(`/projects/${id}/research`),
   reviseBrief: (id: string, feedback: string, dismissed: string[]) =>
     req<{ revision: number; brief: Brief; usage: Usage }>(`/projects/${id}/research/feedback`, {
@@ -253,7 +329,7 @@ export const api = {
   getSections: (id: string) => req<SectionsState>(`/projects/${id}/sections`),
   getCost: (id: string) => req<CostState>(`/projects/${id}/cost`),
   runSection: (id: string, key: string) =>
-    req<SectionRunResult>(`/projects/${id}/sections/${key}`, { method: "POST" }),
+    req<Enqueued>(`/projects/${id}/sections/${key}`, { method: "POST" }),
   listPhases: () => req<{ phases: PhaseCatalogEntry[] }>("/phases"),
   getPhase: (id: string, phase: string) => req<PhaseState>(`/projects/${id}/phases/${phase}`),
   revisePhase: (id: string, phase: string, feedback: string, dismissed: string[]) =>
@@ -267,8 +343,8 @@ export const api = {
       { method: "POST" },
     ),
   runSections: (id: string, keys?: string[]) =>
-    req<{ written: SectionRunResult[]; failed: { key: string; error: string }[] }>(
-      `/projects/${id}/sections`,
-      { method: "POST", body: JSON.stringify({ keys: keys ?? null }) },
-    ),
+    req<Enqueued>(`/projects/${id}/sections`, {
+      method: "POST",
+      body: JSON.stringify({ keys: keys ?? null }),
+    }),
 };

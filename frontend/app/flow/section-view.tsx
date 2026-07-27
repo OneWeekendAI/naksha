@@ -62,6 +62,17 @@ const LABELS: Record<string, string> = {
   missing: "What the research says you are missing",
   scope_verdict: "Is this still the right shape",
   note: "research says",
+  // the case against
+  load_bearing: "The one belief everything rests on",
+  why_it_might_be_false: "Why that might not be true",
+  kill_test: "The cheapest way to find out",
+  already_exists: "Why you might just use something that exists",
+  verdict: "Verdict",
+  verdict_because: "Because",
+  if_you_proceed: "If you build it anyway",
+  test: "the test",
+  stop_if: "stop if",
+  proceed_if: "carry on if",
   // feature breakdown
   behaviour: "what it does",
   states: "states",
@@ -182,11 +193,31 @@ const LABELS: Record<string, string> = {
 /// establish; in the Prompt to Build there is no corpus, and the gaps are what the
 /// agent will be left to invent. Likewise a `note` is "research says" on a scoped
 /// feature and a usage warning on a stack choice.
+/// The line under the gaps box. It reads as an instruction to go and check things,
+/// which is right where gaps are unanswered research questions — and wrong in the two
+/// sections where "gaps" means something else entirely. A section-specific label with
+/// a generic caption under it is still generic copy telling the reader the wrong thing.
+const GAPS_CAPTION: Record<string, string> = {
+  case_against: "Where this argument is thin — read it before you accept the verdict.",
+  build_prompt: "The agent will decide these for itself unless you decide them first.",
+};
+
 const SECTION_LABELS: Record<string, Record<string, string>> = {
   build_prompt: {
     gaps: "What the agent will have to decide for itself",
     note: "using it",
     why: "why not",
+  },
+  case_against: {
+    // Everywhere else "gaps" is a shortfall to apologise for. Here the whole
+    // section is the argument, and its gaps are the reasons to doubt it.
+    gaps: "Where this argument is weakest",
+  },
+  feature_breakdown: {
+    // Risks uses `origin` for which section first named a risk. Here it marks a
+    // feature the research proposed and the founder accepted — same key, opposite
+    // subject, so the global label would misread every adopted feature.
+    origin: "where it came from",
   },
 };
 
@@ -206,6 +237,18 @@ const ORDERS: Record<string, string[]> = {
   competitors: ["direct", "indirect", "crowding", "wedge", "hardest_to_beat"],
   pricing: ["model", "anchors", "recommendation", "reasoning", "willingness_signals", "what_is_free", "risks"],
   mvp_scope: ["scope_verdict", "features", "cut_features", "missing"],
+  // Reading order is the argument's order: the belief, the case against it, the
+  // test that settles it, the alternative, then the verdict. Verdict last on
+  // purpose — a verdict read before its reasoning is just an opinion.
+  case_against: [
+    "load_bearing",
+    "why_it_might_be_false",
+    "kill_test",
+    "already_exists",
+    "verdict",
+    "verdict_because",
+    "if_you_proceed",
+  ],
   feature_breakdown: ["build_order", "features"],
   ui_kit: ["design_language", "stack_note", "widgets"],
   tech_architecture: ["shape", "stack", "data_model", "integrations", "build_risks", "skip_for_now"],
@@ -301,10 +344,33 @@ const ROW_ORDER = [
   "tested_by",
   "why_not",
 ];
+/// Nested single objects get their own order rather than sharing ROW_ORDER.
+/// `cost` and `how_long` already sit mid-list there, after a validation test's
+/// target and kill signal, and hoisting them for the kill test would quietly
+/// reorder every validation row too — one list cannot hold two orders.
+const NESTED_ORDER = ["test", "how_long", "cost", "stop_if", "proceed_if"];
+function nestedRank(k: string) {
+  const i = NESTED_ORDER.indexOf(k);
+  return i === -1 ? NESTED_ORDER.length : i;
+}
+
 function rowRank(k: string) {
   const i = ROW_ORDER.indexOf(k);
   return i === -1 ? ROW_ORDER.length : i;
 }
+
+/// Fields another component renders, so this one must not.
+///
+/// MVP Scope's `missing` list is not a finding to read — it is a decision to make,
+/// and the adoption panel below the section renders it with the tick boxes that make
+/// it one. Shown here too it appeared twice on the same screen, the read-only copy
+/// first, which reads as the real one. Its `strength` also inherited the global
+/// "does well" label meant for a different section — the same trap as the
+/// UNCITED_SECTIONS copy fix, one level down: a generic label has to be re-checked
+/// against every section that starts using the key.
+const OWNED_ELSEWHERE: Record<string, string[]> = {
+  mvp_scope: ["missing"],
+};
 
 function fieldRank(sectionKey: string, k: string) {
   const order = ORDERS[sectionKey];
@@ -345,12 +411,91 @@ function isCardList(v: unknown): v is Record<string, unknown>[] {
   );
 }
 
+/* ------------------------------------------------------------------ *
+ * The honesty meter.
+ *
+ * Every claim in this blueprint already carries where it came from —
+ * cited from the corpus, reasoned by the model, or metered from Naksha's
+ * own usage — and until now that lived only inside each section. It is
+ * the one thing about this product a competitor cannot show without
+ * rebuilding their pipeline, so it belongs where a reader sees it first.
+ *
+ * Which sections count is derived, not listed. A section is included only
+ * if it actually makes provenance-marked claims: the Prompt to Build and
+ * the Case Against compile judgements from sections that already did the
+ * citing, and counting their rows as "0 from research" would report a
+ * design as a shortfall — the same mistake the per-section tally already
+ * had to fix once.
+ * ------------------------------------------------------------------ */
+
+export type Honesty = {
+  cited: number;
+  reasoned: number;
+  measured: number;
+  /** Things the blueprint says it could not establish. Counted alongside the
+   *  claims rather than hidden: an admitted unknown is a kind of answer, and a
+   *  meter that ignored them would flatter every thin corpus. */
+  open: number;
+  total: number;
+  /** Sections that make claims at all — the denominator's real scope. */
+  sections: number;
+};
+
+const EMPTY_HONESTY: Honesty = { cited: 0, reasoned: 0, measured: 0, open: 0, total: 0, sections: 0 };
+
+export function honestyOf(rows: SectionRow[]): Honesty {
+  const out = { ...EMPTY_HONESTY };
+
+  for (const row of rows) {
+    if (row.status !== "done") continue;
+    const { gaps, ...rest } = row.content;
+    const entries = Object.entries(rest).filter(([k]) => !(OWNED_ELSEWHERE[row.key] ?? []).includes(k));
+    const claims = entries
+      .filter(([, v]) => isEvidenceList(v) || isCardList(v))
+      .flatMap(([, v]) => v as Record<string, unknown>[]);
+
+    const cited = claims.filter((e) => e.support === "corpus" || e.confidence === "cited").length;
+    // Compliance rates obligations `cited | general | verify` instead of
+    // `corpus | assumption`, and Name & Positioning uses the same axis. Counting
+    // only `support` dropped three claim-making sections out of the meter
+    // entirely — including their gaps — and quietly under-reported the blueprint.
+    // "general" is the model's own knowledge of the law and "verify" is nobody's
+    // yet: neither came from the corpus, so both belong with reasoning.
+    const reasoned = claims.filter(
+      (e) => e.support === "assumption" || e.confidence === "general" || e.confidence === "verify",
+    ).length;
+    const measured = claims.filter((e) => e.support === "measured").length;
+
+    // A section with no marked claims is not making any — skip it whole, gaps
+    // included, since its "gaps" mean something else entirely.
+    if (cited + reasoned + measured === 0) continue;
+
+    out.cited += cited;
+    out.reasoned += reasoned;
+    out.measured += measured;
+    out.open += Array.isArray(gaps) ? gaps.length : 0;
+    out.sections += 1;
+  }
+
+  out.total = out.cited + out.reasoned + out.measured + out.open;
+  return out;
+}
+
+export function pct(n: number, total: number): number {
+  return total === 0 ? 0 : Math.round((n / total) * 100);
+}
+
 const VERDICT_COLOR: Record<string, string> = {
   confirmed: "var(--ok)",
   contradicted: "var(--bad)",
   unsupported: "var(--warn)",
   still_cut: "var(--muted)",
   reconsider: "var(--bad)",
+  // the case against's own verdict. "build" is green because the evidence carried
+  // it, not as congratulation, and test_first is amber because it is a genuine
+  // instruction to stop and go find out.
+  build: "var(--ok)",
+  test_first: "var(--warn)",
   // compliance exposure, and the confidence attached to each obligation. "verify"
   // is deliberately the same amber as an assumption: it means nobody has checked it.
   significant: "var(--bad)",
@@ -647,13 +792,45 @@ function Field({ k, v, sec }: { k: string; v: unknown; sec?: string }) {
     );
   }
 
+  /* A single nested object — the Case Against's kill test is the first one in the
+     blueprint. Every other section either states a value or lists rows, so an
+     object here matched no branch and rendered as a heading with nothing under
+     it: the most important field in the section, silently invisible. Rendered as
+     one card of labelled rows, with the two thresholds set apart, since the whole
+     point of that pair is that you can tell them apart at a glance. */
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    const outcomes = ["stop_if", "proceed_if"];
+    return (
+      <div className="mb-7">
+        <div className="field-label mb-1.5">{title(k, sec)}</div>
+        <div className="card">
+          {Object.entries(o)
+            .filter(([, val]) => typeof val === "string" && val)
+            .sort(([a], [b]) => nestedRank(a) - nestedRank(b))
+            .map(([kk, val]) => (
+              <div key={kk} className="mb-2.5 last:mb-0">
+                <span
+                  className="stamp"
+                  style={outcomes.includes(kk) ? { color: kk === "stop_if" ? "var(--bad)" : "var(--ok)" } : undefined}
+                >
+                  {title(kk, sec)}
+                </span>
+                <div className="prose-serif mt-0.5 text-[0.98rem]">{val as string}</div>
+              </div>
+            ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="mb-7">
       <div className="field-label mb-1.5">{title(k, sec)}</div>
 
       {/* A one-word rating renders as a rating, not as a one-word paragraph. */}
       {typeof v === "string" &&
-        (k === "exposure" ? (
+        (k === "exposure" || k === "verdict" ? (
           <div className="-ml-2">
             <Verdict v={v} />
           </div>
@@ -687,7 +864,7 @@ function Field({ k, v, sec }: { k: string; v: unknown; sec?: string }) {
                   k !== "verdict" &&
                   k !== "severity",
               )
-              .sort(([a], [b]) => rowRank(a) - rowRank(b));
+              .sort(([a], [b]) => nestedRank(a) - nestedRank(b));
             // Where a row carries a verdict, the verdict IS the signal and the
             // corpus/assumption banner actively misleads — "FROM RESEARCH" sitting
             // above "UNSUPPORTED" reads as a contradiction. `support` there describes
@@ -788,9 +965,9 @@ export function SectionView({ row }: { row: SectionRow }) {
   }
 
   const { gaps, ...rest } = row.content;
-  const entries = Object.entries(rest).sort(
-    ([a], [b]) => fieldRank(row.key, a) - fieldRank(row.key, b),
-  );
+  const entries = Object.entries(rest)
+    .filter(([k]) => !(OWNED_ELSEWHERE[row.key] ?? []).includes(k))
+    .sort(([a], [b]) => fieldRank(row.key, a) - fieldRank(row.key, b));
   // Compliance rates each obligation with `confidence` rather than `support`,
   // because "cited" and "I am confident this is general law" are different claims.
   // Both count toward the same tally so the header does not read "0 from research"
@@ -844,7 +1021,7 @@ export function SectionView({ row }: { row: SectionRow }) {
             ))}
           </ul>
           <div className="stamp mt-3 normal-case tracking-normal">
-            The honest holes — the cheapest things to go and check yourself.
+            {GAPS_CAPTION[row.key] ?? "The honest holes — the cheapest things to go and check yourself."}
           </div>
         </div>
       )}

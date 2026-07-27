@@ -19,21 +19,24 @@ const MAX_BODY_CHARS: usize = 500_000;
 const FETCH_CONCURRENCY: usize = 4;
 
 pub struct RunSummary {
-    pub run_id: String,
     pub queries: Vec<String>,
     pub stats: Value,
 }
 
+/// `run_id` is the `runs` row this collection belongs to; it owns the status lifecycle now,
+/// so this function no longer opens or closes a run of its own. `pages.run_id` points at it,
+/// which is why the id has to arrive from outside rather than being minted here.
 pub async fn run_collection(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     llm: &crate::llm::DeepSeek,
     project_id: &str,
+    run_id: &str,
 ) -> anyhow::Result<RunSummary> {
     // Require a locked plan — research runs on agreed scope, not drafts.
     let row = sqlx::query(
         "SELECT p.form, pl.plan FROM projects p
          JOIN plans pl ON pl.project_id = p.id AND pl.locked_at IS NOT NULL
-         WHERE p.id = ? ORDER BY pl.revision DESC LIMIT 1",
+         WHERE p.id = $1 ORDER BY pl.revision DESC LIMIT 1",
     )
     .bind(project_id)
     .fetch_optional(db)
@@ -45,33 +48,18 @@ pub async fn run_collection(
     let (queries, usage) = llm.generate_queries(&form, &plan).await?;
     crate::record_call(db, project_id, "queries", &usage).await?;
 
-    let run_id = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO collect_runs (id, project_id, status, queries, created_at) VALUES (?, ?, 'running', ?, ?)")
-        .bind(&run_id)
-        .bind(project_id)
-        .bind(serde_json::to_string(&queries)?)
-        .bind(Utc::now().to_rfc3339())
-        .execute(db)
-        .await?;
+    // Publish the queries before fetching starts: they are the only thing worth watching
+    // during the two minutes the collector spends on the network.
+    crate::runs::progress(db, run_id, json!({ "queries": queries, "current": "fetching" })).await?;
 
-    let result = collect(db, project_id, &run_id, &queries).await;
-    let (status, stats) = match &result {
-        Ok(stats) => ("done", stats.clone()),
-        Err(e) => ("failed", json!({ "error": e.to_string() })),
-    };
-    sqlx::query("UPDATE collect_runs SET status = ?, stats = ?, finished_at = ? WHERE id = ?")
-        .bind(status)
-        .bind(stats.to_string())
-        .bind(Utc::now().to_rfc3339())
-        .bind(&run_id)
-        .execute(db)
-        .await?;
+    let stats = collect(db, project_id, run_id, &queries).await?;
+    crate::runs::progress(db, run_id, json!({ "stats": stats, "current": "done" })).await?;
 
-    Ok(RunSummary { run_id, queries, stats: result? })
+    Ok(RunSummary { queries, stats })
 }
 
 async fn collect(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     project_id: &str,
     run_id: &str,
     queries: &[String],
@@ -139,8 +127,12 @@ async fn collect(
                     continue;
                 }
                 let inserted = sqlx::query(
-                    "INSERT OR IGNORE INTO pages (id, run_id, project_id, url, title, query, content, word_count, fetched_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    // ON CONFLICT DO NOTHING is Postgres's INSERT OR IGNORE. The conflict
+                    // target is the (project_id, url) unique constraint — the same-URL
+                    // dedupe that reddit host normalization depends on.
+                    "INSERT INTO pages (id, run_id, project_id, url, title, query, content, word_count, fetched_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     ON CONFLICT (project_id, url) DO NOTHING",
                 )
                 .bind(Uuid::new_v4().to_string())
                 .bind(run_id)
@@ -179,16 +171,26 @@ async fn collect(
 /// plain HTTP clients now (DDG 202s even curl with browser headers); ddgs
 /// impersonates a real browser and rotates backends. One retry on failure.
 async fn sidecar_search(query: &str) -> anyhow::Result<Vec<String>> {
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/search.py");
+    // In the container the script sits beside the binary and ddgs is already installed, so
+    // the interpreter is plain `python3`. On a laptop it is `uv run`, which resolves the
+    // inline dependency block on the fly. Both are configured, not detected.
+    let script = std::env::var("NAKSHA_SEARCH_SCRIPT")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/search.py").to_string());
+    let runner = std::env::var("NAKSHA_PYTHON").unwrap_or_else(|_| "uv".to_string());
+
     for attempt in 0..2 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
-        let out = tokio::process::Command::new("uv")
-            .args(["run", "--quiet", script, query, &RESULTS_PER_QUERY.to_string()])
+        let mut cmd = tokio::process::Command::new(&runner);
+        if runner == "uv" {
+            cmd.args(["run", "--quiet"]);
+        }
+        let out = cmd
+            .args([&script, query, &RESULTS_PER_QUERY.to_string()])
             .output()
             .await
-            .context("failed to run uv — is uv installed?")?;
+            .with_context(|| format!("failed to run {runner} — is it installed?"))?;
         if !out.status.success() {
             eprintln!("search sidecar failed for '{query}' (attempt {}): {}", attempt + 1, String::from_utf8_lossy(&out.stderr));
             continue;

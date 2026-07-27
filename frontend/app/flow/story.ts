@@ -27,6 +27,10 @@ export type Chapter = {
   keys: string[];
   /** The backend phase whose gate closes this chapter, if it has one. */
   phase?: string;
+  /** What to call this chapter in "Approve ___". Chapter titles are mostly
+   *  noun phrases that slot straight in, but a title phrased as a question does
+   *  not — "Approve should you build this at all" is not a sentence. */
+  approveAs?: string;
 };
 
 export const CHAPTERS: Chapter[] = [
@@ -92,6 +96,16 @@ export const CHAPTERS: Chapter[] = [
     phase: "go_to_market",
   },
   {
+    id: "verdict",
+    act: "Act VI",
+    title: "Should you build this at all?",
+    premise:
+      "Everything above helps you build it. This asks whether you should — and it is allowed to say no. It comes before the build order on purpose.",
+    keys: ["case_against"],
+    phase: "verdict",
+    approveAs: "the case against",
+  },
+  {
     id: "handoff",
     act: "Finale",
     title: "The order you hand to the machine",
@@ -120,6 +134,7 @@ export const SCENE: Record<string, string> = {
   validation_plan: "Cheap tests that could kill the idea before you build it.",
   name_positioning: "What to call it, and what to position it against.",
   risks: "What is most likely to end this, ranked.",
+  case_against: "The argument that you should not build this — and the cheapest way to settle it.",
   build_prompt: "The message you paste into a coding agent to start.",
 };
 
@@ -161,6 +176,8 @@ export const MAKING: Record<string, string> = {
     "Positioning is the part that matters; the name is the part founders spend three weeks on instead. It states no domain or trademark as free or taken — it cannot check, and that is the one error a reader can falsify in ten seconds — so every candidate carries what to go and verify instead of a result.",
   risks:
     "Being a rollup is the trap: restating what earlier sections already said adds nothing you have not read. So every risk declares which section already named it, and the ones marked new are where it earns its place — the risks that kill weekend projects live in the seams, like nobody changing their habits or the founder losing interest in week three.",
+  case_against:
+    "Founders say idea-validation tools have become anything that makes you feel you are right — that nothing genuinely tries to invalidate an idea. So this section argues the other side, once, using this blueprint's own gaps and unsupported verdicts rather than generic startup pessimism. It names the single belief everything rests on, gives you a test that could disprove it in days, and reaches a verdict that is allowed to be reconsider.",
   build_prompt:
     "Every other section writes; this one compiles. The failure it guards against is not a missing detail but an agent that reads everything, scaffolds a project and stops to ask what is next. Three things prevent that: the first block is an order rather than a description, every milestone ends in a command you can run and a result you can see, and one rule handles everything the blueprint could not — anything unspecified, pick the simplest thing, write it down, keep going.",
 };
@@ -197,8 +214,15 @@ export const GATE: Record<string, { intro: string; locked: string; example: stri
   go_to_market: {
     intro:
       "Four sections, and they chain hard: the tests have to run through the channel the launch strategy picked, and the risks section ranks what the other three already named. Correct the channel and everything downstream of it is rewritten.",
-    locked: "Sixteen sections are frozen. One thing is left, and it is built from all of them.",
+    locked: "Sixteen sections are frozen. Before the build order, one section asks whether any of it should be built.",
     example: "e.g. I have no audience anywhere — assume zero followers and pick a channel that works cold",
+  },
+  verdict: {
+    intro:
+      "Argue back if it is wrong, but read it first. It is the only section written to talk you out of this, and rejecting it because it stings is exactly the failure it exists to catch.",
+    locked:
+      "You have read the case against and accepted it. What follows is the build order.",
+    example: "e.g. I have already spoken to eleven people who want this — weigh that against the corpus gap",
   },
   handoff: {
     intro:

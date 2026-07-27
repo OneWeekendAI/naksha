@@ -6,8 +6,8 @@
  * only — same pen as the registration marks on sheet 01, no fills, no
  * colour beyond the oxide accent it inherits.
  *
- * Deliberately eight marks, not seventeen: a mark per section would be
- * decoration competing with the content it sits above.
+ * Deliberately one mark per chapter, not per section: a mark per section
+ * would be decoration competing with the content it sits above.
  * ------------------------------------------------------------------ */
 
 const S = {
@@ -130,6 +130,24 @@ export function MarkHandoff() {
   );
 }
 
+/** Act VI — a balance, tipped. Not the blind scales of a fair hearing: this
+ *  chapter argues one side on purpose, and the beam should look like it has
+ *  already moved. */
+export function MarkVerdict() {
+  return (
+    <Frame>
+      <path d="M32 14 L32 44" style={{ "--len": 30 } as React.CSSProperties} />
+      <path d="M24 50 L40 50" style={{ "--len": 16, animationDelay: "0.15s" } as React.CSSProperties} />
+      <path d="M32 44 L27 50 M32 44 L37 50" style={{ "--len": 16, animationDelay: "0.2s" } as React.CSSProperties} />
+      <path d="M13 20 L51 27" style={{ "--len": 39, animationDelay: "0.3s" } as React.CSSProperties} />
+      <path d="M13 20 L13 27" style={{ "--len": 7, animationDelay: "0.45s" } as React.CSSProperties} />
+      <path d="M6 27 Q13 37 20 27" style={{ "--len": 20, animationDelay: "0.5s" } as React.CSSProperties} />
+      <path d="M51 27 L51 32" style={{ "--len": 5, animationDelay: "0.55s" } as React.CSSProperties} />
+      <path d="M45 32 Q51 39 57 32" style={{ "--len": 18, animationDelay: "0.6s" } as React.CSSProperties} />
+    </Frame>
+  );
+}
+
 export const MARKS: Record<string, () => React.JSX.Element> = {
   plan: MarkIdea,
   method: MarkMethod,
@@ -138,5 +156,6 @@ export const MARKS: Record<string, () => React.JSX.Element> = {
   product: MarkProduct,
   build: MarkBuild,
   go_to_market: MarkLaunch,
+  verdict: MarkVerdict,
   handoff: MarkHandoff,
 };

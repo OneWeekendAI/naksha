@@ -18,11 +18,11 @@ struct Inputs {
 /// the research lock is that what a section cites cannot move afterwards; writing
 /// sections against an unapproved corpus would produce citations to evidence the
 /// user never agreed was correct.
-async fn load_inputs(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<Inputs> {
+async fn load_inputs(db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<Inputs> {
     let row = sqlx::query(
         "SELECT p.form, pl.plan FROM projects p
          JOIN plans pl ON pl.project_id = p.id AND pl.locked_at IS NOT NULL
-         WHERE p.id = ? ORDER BY pl.revision DESC LIMIT 1",
+         WHERE p.id = $1 ORDER BY pl.revision DESC LIMIT 1",
     )
     .bind(project_id)
     .fetch_optional(db)
@@ -31,7 +31,7 @@ async fn load_inputs(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<
 
     let brief_row = sqlx::query(
         "SELECT brief FROM research_briefs
-         WHERE project_id = ? AND locked_at IS NOT NULL
+         WHERE project_id = $1 AND locked_at IS NOT NULL
          ORDER BY revision DESC LIMIT 1",
     )
     .bind(project_id)
@@ -43,7 +43,7 @@ async fn load_inputs(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<
 
     let answer_rows = sqlx::query(
         "SELECT seq, question, category, answer FROM research_answers
-         WHERE project_id = ? ORDER BY seq",
+         WHERE project_id = $1 ORDER BY seq",
     )
     .bind(project_id)
     .fetch_all(db)
@@ -75,10 +75,24 @@ async fn load_inputs(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<
     })
 }
 
+/// A phase title with "the" in front, unless it brought its own.
+///
+/// Phase titles are mostly bare nouns — "Foundation", "Market" — that need an
+/// article to read as a sentence. "The Case Against" does not, and gluing one on
+/// produced "approve the the case against first".
+fn article(title: &str) -> String {
+    let lower = title.to_lowercase();
+    if lower.starts_with("the ") || lower.starts_with("a ") || lower.starts_with("an ") {
+        lower
+    } else {
+        format!("the {lower}")
+    }
+}
+
 /// Write one section. Generic over the spec — adding a section means adding a
 /// SectionSpec, never another function like this one.
 pub async fn run_section(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     llm: &llm::DeepSeek,
     project_id: &str,
     key: &str,
@@ -90,18 +104,30 @@ pub async fn run_section(
 
 /// Write every section in a group, in seq order, persisting each as it completes.
 /// A later failure never discards an earlier success.
+/// `run_id`, when present, receives coarse progress. Seventeen sections take ~10 minutes
+/// with no request held open, so "which one is it on" is the only thing the user can
+/// meaningfully watch — and each section already persists on completion, so reporting it
+/// costs one extra UPDATE per section.
 pub async fn run_group(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     llm: &llm::DeepSeek,
     project_id: &str,
     keys: &[&str],
+    run_id: Option<&str>,
 ) -> anyhow::Result<Value> {
     let inputs = load_inputs(db, project_id).await?;
     let mut written = Vec::new();
     let mut failed = Vec::new();
 
-    for key in keys {
+    for (i, key) in keys.iter().enumerate() {
         let spec = llm::section_spec(key).ok_or_else(|| anyhow!("unknown section '{key}'"))?;
+        if let Some(run) = run_id {
+            let patch = json!({ "done": i, "total": keys.len(), "current": key });
+            // Progress is a courtesy to the UI; failing to report it must not fail the run.
+            if let Err(e) = crate::runs::progress(db, run, patch).await {
+                eprintln!("progress update failed: {e:#}");
+            }
+        }
         match write_one(db, llm, project_id, spec, &inputs).await {
             Ok(v) => written.push(v),
             Err(e) => {
@@ -115,6 +141,9 @@ pub async fn run_group(
         }
     }
 
+    if let Some(run) = run_id {
+        let _ = crate::runs::progress(db, run, json!({ "done": keys.len(), "total": keys.len(), "current": null })).await;
+    }
     Ok(json!({ "written": written, "failed": failed }))
 }
 
@@ -143,7 +172,7 @@ fn project_dep(key: &str, mut content: Value) -> Value {
 }
 
 async fn write_one(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     llm: &llm::DeepSeek,
     project_id: &str,
     spec: &SectionSpec,
@@ -155,7 +184,7 @@ async fn write_one(
 /// The single write path. `feedback` empty means a first draft; non-empty means the
 /// user corrected this section and it is being rewritten.
 async fn write_one_with_correction(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     llm: &llm::DeepSeek,
     project_id: &str,
     spec: &SectionSpec,
@@ -175,11 +204,11 @@ async fn write_one_with_correction(
             let prereq = llm::phase(req).ok_or_else(|| anyhow!("unknown phase '{req}'"))?;
             if !prereq.gate.is_locked(db, project_id).await? {
                 return Err(anyhow!(
-                    "'{}' belongs to the {} phase, which builds on the {} phase — approve the {} first so the decisions these sections conform to cannot move underneath them",
+                    "'{}' belongs to the {} phase, which builds on the {} phase — approve {} first so the decisions these sections conform to cannot move underneath them",
                     spec.key,
                     phase.name,
                     prereq.name,
-                    prereq.title.to_lowercase(),
+                    article(prereq.title),
                 ));
             }
         }
@@ -211,7 +240,7 @@ async fn write_one_with_correction(
     for dep in spec.deps {
         let row = sqlx::query(
             "SELECT content FROM sections
-             WHERE project_id = ? AND key = ? AND status = 'done'
+             WHERE project_id = $1 AND key = $2 AND status = 'done'
              ORDER BY revision DESC LIMIT 1",
         )
         .bind(project_id)
@@ -238,12 +267,30 @@ async fn write_one_with_correction(
     } else {
         None
     };
+    // What the founder accepted from the research, for the sections that turn a
+    // feature list into specifications. Everywhere else it would just be noise —
+    // Pricing does not care which features were the founder's idea.
+    let adopted = if llm::ADOPTING_SECTIONS.contains(&spec.key) {
+        crate::adoptions::for_sections(db, project_id).await?
+    } else {
+        None
+    };
     let deps = Value::Object(deps);
 
     let started = std::time::Instant::now();
     let correction = if feedback.is_empty() { None } else { Some((feedback, dismissed)) };
     let (content, usage) = llm
-        .write_section(spec, &inputs.form, &inputs.plan, &inputs.brief, &qa, &deps, measured.as_ref(), correction)
+        .write_section(
+            spec,
+            &inputs.form,
+            &inputs.plan,
+            &inputs.brief,
+            &qa,
+            &deps,
+            measured.as_ref(),
+            adopted.as_ref(),
+            correction,
+        )
         .await?;
     crate::record_call(db, project_id, &format!("section:{}", spec.key), &usage).await?;
 
@@ -266,8 +313,8 @@ async fn write_one_with_correction(
     }))
 }
 
-async fn next_revision(db: &sqlx::SqlitePool, project_id: &str, key: &str) -> anyhow::Result<i64> {
-    let row = sqlx::query("SELECT COALESCE(MAX(revision), 0) AS r FROM sections WHERE project_id = ? AND key = ?")
+async fn next_revision(db: &sqlx::PgPool, project_id: &str, key: &str) -> anyhow::Result<i64> {
+    let row = sqlx::query("SELECT COALESCE(MAX(revision), 0) AS r FROM sections WHERE project_id = $1 AND key = $2")
         .bind(project_id)
         .bind(key)
         .fetch_one(db)
@@ -276,7 +323,7 @@ async fn next_revision(db: &sqlx::SqlitePool, project_id: &str, key: &str) -> an
 }
 
 async fn insert_section(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     project_id: &str,
     spec: &SectionSpec,
     revision: i64,
@@ -286,7 +333,7 @@ async fn insert_section(
 ) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO sections (id, project_id, key, seq, revision, status, content, error, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(project_id)
@@ -304,13 +351,13 @@ async fn insert_section(
 
 /// Latest revision of every section written for this project, plus the catalogue
 /// of sections that exist in code so the UI can show what is still missing.
-pub async fn get_sections(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<Value> {
+pub async fn get_sections(db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<Value> {
     let rows = sqlx::query(
         "SELECT s.key, s.seq, s.revision, s.status, s.content, s.error, s.created_at, s.locked_at
          FROM sections s
-         JOIN (SELECT key, MAX(revision) AS r FROM sections WHERE project_id = ? GROUP BY key) m
+         JOIN (SELECT key, MAX(revision) AS r FROM sections WHERE project_id = $1 GROUP BY key) m
            ON m.key = s.key AND m.r = s.revision
-         WHERE s.project_id = ?
+         WHERE s.project_id = $2
          ORDER BY s.seq",
     )
     .bind(project_id)
@@ -346,12 +393,12 @@ pub async fn get_sections(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Re
 
 /// Snapshot of the phase's sections as they currently stand, stored as the gate's
 /// proposal so an approval records exactly what was approved.
-async fn phase_snapshot(db: &sqlx::SqlitePool, project_id: &str, phase: &llm::Phase) -> anyhow::Result<Value> {
+async fn phase_snapshot(db: &sqlx::PgPool, project_id: &str, phase: &llm::Phase) -> anyhow::Result<Value> {
     let mut out = serde_json::Map::new();
     for key in phase.keys {
         let row = sqlx::query(
             "SELECT content, revision FROM sections
-             WHERE project_id = ? AND key = ? AND status = 'done'
+             WHERE project_id = $1 AND key = $2 AND status = 'done'
              ORDER BY revision DESC LIMIT 1",
         )
         .bind(project_id)
@@ -383,7 +430,7 @@ async fn phase_snapshot(db: &sqlx::SqlitePool, project_id: &str, phase: &llm::Ph
 /// dependency order, so a corrected problem statement flows into the persona and
 /// spine rather than leaving them stale.
 pub async fn revise_phase(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     llm: &llm::DeepSeek,
     project_id: &str,
     phase_name: &str,
@@ -435,7 +482,7 @@ pub async fn revise_phase(
 
 /// Approve a phase: lock the gate and stamp every section it covers, so the
 /// decisions later sections conform to cannot move underneath them.
-pub async fn approve_phase(db: &sqlx::SqlitePool, project_id: &str, phase_name: &str) -> anyhow::Result<Value> {
+pub async fn approve_phase(db: &sqlx::PgPool, project_id: &str, phase_name: &str) -> anyhow::Result<Value> {
     let phase = llm::phase(phase_name).ok_or_else(|| anyhow!("unknown phase '{phase_name}'"))?;
     let keys = phase.keys;
     if phase.gate.history(db, project_id).await?.is_empty() {
@@ -450,8 +497,8 @@ pub async fn approve_phase(db: &sqlx::SqlitePool, project_id: &str, phase_name: 
     let locked_at = phase.gate.lock(db, project_id).await?;
     for key in keys {
         sqlx::query(
-            "UPDATE sections SET locked_at = ? WHERE project_id = ? AND key = ?
-             AND revision = (SELECT MAX(revision) FROM sections WHERE project_id = ? AND key = ?)",
+            "UPDATE sections SET locked_at = $1 WHERE project_id = $2 AND key = $3
+             AND revision = (SELECT MAX(revision) FROM sections WHERE project_id = $4 AND key = $5)",
         )
         .bind(&locked_at)
         .bind(project_id)
@@ -464,7 +511,7 @@ pub async fn approve_phase(db: &sqlx::SqlitePool, project_id: &str, phase_name: 
     Ok(json!({ "phase": phase.name, "locked_at": locked_at, "sections": keys }))
 }
 
-pub async fn get_phase(db: &sqlx::SqlitePool, project_id: &str, phase_name: &str) -> anyhow::Result<Value> {
+pub async fn get_phase(db: &sqlx::PgPool, project_id: &str, phase_name: &str) -> anyhow::Result<Value> {
     let phase = llm::phase(phase_name).ok_or_else(|| anyhow!("unknown phase '{phase_name}'"))?;
     let revisions = phase.gate.history(db, project_id).await?;
     let list: Vec<Value> = revisions
@@ -497,4 +544,18 @@ pub async fn get_phase(db: &sqlx::SqlitePool, project_id: &str, phase_name: &str
         "revisions": list,
         "locked": phase.gate.is_locked(db, project_id).await?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::article;
+
+    #[test]
+    fn phase_titles_get_exactly_one_article() {
+        assert_eq!(article("Foundation"), "the foundation");
+        assert_eq!(article("Go to Market"), "the go to market");
+        // The one that broke it: a title carrying its own article.
+        assert_eq!(article("The Case Against"), "the case against");
+        assert_eq!(article("An Audit"), "an audit");
+    }
 }

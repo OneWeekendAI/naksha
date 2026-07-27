@@ -1,17 +1,21 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   api,
+  type AdoptionsState,
   type CostState,
   type PageRow,
   type PhaseState,
   type ProjectDetail,
+  type Recommendation,
   type ResearchState,
+  type RunRow,
+  type RunsState,
   type SectionsState,
 } from "@/lib/api";
-import { SectionView } from "./section-view";
+import { SectionView, honestyOf, pct, type Honesty } from "./section-view";
 import { MARKS } from "./doodles";
 import { CHAPTERS, GATE, MAKING, SCENE, type Chapter } from "./story";
 import { ThemeToggle } from "../ui/theme-toggle";
@@ -45,6 +49,8 @@ export default function Blueprint({ projectId }: { projectId: string }) {
   const [sections, setSections] = useState<SectionsState | null>(null);
   const [phases, setPhases] = useState<Phases>({});
   const [cost, setCost] = useState<CostState | null>(null);
+  const [runs, setRuns] = useState<RunsState | null>(null);
+  const [adoptions, setAdoptions] = useState<AdoptionsState | null>(null);
 
   // The open chapter lives in the hash, so a chapter is linkable, survives a
   // refresh, and the back button walks the story rather than leaving the page.
@@ -69,13 +75,15 @@ export default function Blueprint({ projectId }: { projectId: string }) {
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
-    const [p, r, pg, sc, ph, co] = await Promise.all([
+    const [p, r, pg, sc, ph, co, ru, ad] = await Promise.all([
       api.getProject(projectId),
       api.getResearch(projectId).catch(() => null),
       api.listPages(projectId).then((x) => x.pages).catch(() => [] as PageRow[]),
       api.getSections(projectId).catch(() => null),
       fetchPhases(projectId),
       api.getCost(projectId).catch(() => null),
+      api.listRuns(projectId).catch(() => null),
+      api.listAdoptions(projectId).catch(() => null),
     ]);
     setDetail(p);
     setResearch(r);
@@ -83,6 +91,8 @@ export default function Blueprint({ projectId }: { projectId: string }) {
     setSections(sc);
     setPhases(ph);
     setCost(co);
+    setRuns(ru);
+    setAdoptions(ad);
   }, [projectId]);
 
   useEffect(() => {
@@ -92,7 +102,12 @@ export default function Blueprint({ projectId }: { projectId: string }) {
       .finally(() => setLoading(false));
   }, [load]);
 
-  /** Every mutating action is the same shape: mark busy, run, reload, surface the error. */
+  /** Every mutating action is the same shape: mark busy, run, reload, surface the error.
+   *
+   *  For the actions that start a job this only covers the enqueue — the POST
+   *  returns 202 in milliseconds and the work carries on elsewhere. The reload
+   *  picks up the new active run, and from there the banner below follows the
+   *  server rather than this flag. */
   const run = useCallback(
     async (label: string, fn: () => Promise<unknown>) => {
       setBusy(label);
@@ -109,6 +124,59 @@ export default function Blueprint({ projectId }: { projectId: string }) {
     [load],
   );
 
+  /* ---- following a run ----
+   *
+   * The server is the only thing that knows a job is still going, so the page
+   * asks it rather than remembering. That is what makes a refresh mid-run, a
+   * second tab, and a job that outlives the browser all behave the same.
+   *
+   * Sections are re-fetched on every tick, not just at the end: each one is
+   * persisted the moment it is written, so the chapters visibly fill in. */
+  const active = runs?.active ?? null;
+  const activeId = active?.id ?? null;
+
+  useEffect(() => {
+    if (!activeId) return;
+    let cancelled = false;
+    const t = setInterval(async () => {
+      try {
+        const [r, sc] = await Promise.all([
+          api.listRuns(projectId),
+          api.getSections(projectId).catch(() => null),
+        ]);
+        if (cancelled) return;
+        setRuns(r);
+        if (sc) setSections(sc);
+        // The run ended: pull everything else, since pages, research and cost
+        // have all moved and only a full load can tell what the next move is.
+        if (!r.active) await load();
+      } catch {
+        // A dropped poll is not worth surfacing — the next tick tells the same story.
+      }
+    }, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+  }, [activeId, projectId, load]);
+
+  // Elapsed time needs its own tick; the poll is too coarse to count seconds with.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!activeId) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [activeId]);
+
+  /** The most recent run, only while it is worth reporting: a failure the user
+   *  has not yet acted on. A finished run needs no announcement — its output is
+   *  already on the page. */
+  const lastFailure = useMemo(() => {
+    const last = runs?.runs?.[0];
+    return last && last.status === "failed" ? last : null;
+  }, [runs]);
+
   const written = useMemo(
     () => new Set((sections?.sections ?? []).filter((s) => s.status === "done").map((s) => s.key)),
     [sections],
@@ -118,6 +186,10 @@ export default function Blueprint({ projectId }: { projectId: string }) {
     () => nextMove({ detail, planLocked, pages, research, written, phases, run }),
     [detail, planLocked, pages, research, written, phases, run],
   );
+
+  // Computed from the provenance marks already on every row — no extra model call,
+  // no extra storage. It is the product's own discipline, finally visible.
+  const honesty = useMemo(() => honestyOf(sections?.sections ?? []), [sections]);
 
   const chapter = CHAPTERS.find((c) => c.id === open) ?? CHAPTERS[0];
   const totalWritten = written.size;
@@ -151,46 +223,66 @@ export default function Blueprint({ projectId }: { projectId: string }) {
           {detail?.revisions.at(-1)?.plan.one_liner ?? "untitled"}
         </h1>
         <div className="stamp mt-4 flex flex-wrap gap-x-6 gap-y-1.5">
-          <span>{totalWritten} of 17 sections</span>
+          {/* From the backend's own catalogue — a literal here drifted the moment
+              an eighteenth section was added. */}
+          <span>
+            {totalWritten} of {sections?.available.length ?? CHAPTERS.flatMap((c) => c.keys).length} sections
+          </span>
           <span>{pages.length} sources read</span>
           {research && <span>{research.chunk_stats.chunks} passages</span>}
           {cost && <span>${cost.cost_usd.toFixed(4)} spent</span>}
           <span className="font-mono">{projectId.slice(0, 8)}</span>
         </div>
+        {honesty.total > 0 && <Meter h={honesty} />}
       </header>
 
-      {/* the one thing to do next */}
+      {/* what is happening now, or the one thing to do next — never both,
+          because during a run the next move is not yet knowable */}
       <section className="mx-auto mt-8 max-w-6xl">
-        <div className="next-card rise">
-          <div className="flex flex-wrap items-center justify-between gap-5">
-            <div className="min-w-0">
-              <p className="stamp text-[var(--oxide)]">next move</p>
-              <p className="lede mt-1.5">{next.title}</p>
-              <p className="prose-serif mt-1 max-w-2xl text-[0.98rem]">{next.why}</p>
+        {active ? (
+          <RunBanner run={active} now={now} />
+        ) : (
+          <div className="next-card rise">
+            <div className="flex flex-wrap items-center justify-between gap-5">
+              <div className="min-w-0">
+                <p className="stamp text-[var(--oxide)]">next move</p>
+                <p className="lede mt-1.5">{next.title}</p>
+                <p className="prose-serif mt-1 max-w-2xl text-[0.98rem]">{next.why}</p>
+              </div>
+              <div className="flex shrink-0 items-center gap-4">
+                {open !== next.chapter && (
+                  <button type="button" className="ghost" onClick={() => setOpen(next.chapter)}>
+                    go there
+                  </button>
+                )}
+                {next.action && (
+                  <button
+                    type="button"
+                    className="press"
+                    disabled={!!busy}
+                    onClick={next.action.run}
+                    title={next.action.slow ? "this one takes a couple of minutes" : undefined}
+                  >
+                    {busy ?? next.action.label}
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="flex shrink-0 items-center gap-4">
-              {open !== next.chapter && (
-                <button type="button" className="ghost" onClick={() => setOpen(next.chapter)}>
-                  go there
-                </button>
-              )}
-              {next.action && (
-                <button
-                  type="button"
-                  className="press"
-                  disabled={!!busy}
-                  onClick={next.action.run}
-                  title={next.action.slow ? "this one takes a couple of minutes" : undefined}
-                >
-                  {busy ?? next.action.label}
-                </button>
-              )}
-            </div>
+            {next.action?.slow && !busy && (
+              <p className="stamp mt-3">runs for a minute or two — you can close the tab, it keeps going</p>
+            )}
           </div>
-          {next.action?.slow && !busy && (
-            <p className="stamp mt-3">runs for a minute or two — leave the tab open</p>
-          )}
-        </div>
+        )}
+        {/* A job that died reports through the run row, not through the request
+            that started it — that request returned 202 and succeeded. */}
+        {!active && lastFailure && (
+          <div className="mt-3 border-l-2 border-[var(--bad)] pl-3">
+            <p className="stamp text-[var(--bad)]">{describeRun(lastFailure).label} failed</p>
+            <p className="mt-1 whitespace-pre-wrap font-mono text-[12px] leading-relaxed text-[var(--bad)]">
+              {lastFailure.error ?? "no error was recorded"}
+            </p>
+          </div>
+        )}
         {err && (
           <p className="mt-3 whitespace-pre-wrap font-mono text-[12px] leading-relaxed text-[var(--bad)]">{err}</p>
         )}
@@ -211,7 +303,11 @@ export default function Blueprint({ projectId }: { projectId: string }) {
             cost={cost}
             planLocked={planLocked}
             written={written}
-            busy={busy}
+            adoptions={adoptions}
+            /* An active job blocks the chapter's own buttons for the same reason
+               it blocks the next move: the backend allows one run per project,
+               so a second press can only ever earn a rejection. */
+            busy={busy ?? (active ? `${describeRun(active).label.toLowerCase()}…` : null)}
             run={run}
           />
 
@@ -219,6 +315,261 @@ export default function Blueprint({ projectId }: { projectId: string }) {
         </div>
       </div>
     </main>
+  );
+}
+
+/* ---------- the honesty meter ---------- */
+
+/** One line saying how much of this blueprint is evidence and how much is
+ *  reasoning.
+ *
+ *  Not a score, and deliberately not framed as one — a high cited share on a
+ *  well-documented market is easy, and a low one on a niche nobody has written
+ *  about is honest rather than bad. It is a disclosure. */
+function Meter({ h }: { h: Honesty }) {
+  const parts = [
+    { key: "cited", n: h.cited, label: "cited from research", color: "var(--ok)" },
+    { key: "reasoned", n: h.reasoned, label: "reasoned", color: "var(--warn)" },
+    { key: "measured", n: h.measured, label: "measured", color: "var(--info)" },
+    { key: "open", n: h.open, label: "open questions", color: "var(--muted)" },
+  ].filter((p) => p.n > 0);
+
+  return (
+    <div className="mt-5 max-w-2xl">
+      <div className="flex h-1 w-full overflow-hidden" role="img" aria-label="provenance of this blueprint">
+        {parts.map((p) => (
+          <span key={p.key} style={{ width: `${pct(p.n, h.total)}%`, background: p.color }} />
+        ))}
+      </div>
+      <p className="stamp mt-2 flex flex-wrap gap-x-4 gap-y-1">
+        {parts.map((p) => (
+          <span key={p.key} className="flex items-center gap-1.5">
+            <span className="inline-block h-1.5 w-1.5" style={{ background: p.color }} aria-hidden />
+            {pct(p.n, h.total)}% {p.label}
+          </span>
+        ))}
+      </p>
+    </div>
+  );
+}
+
+/* ---------- adopting what the research recommended ---------- */
+
+const STRENGTH_COPY: Record<string, string> = {
+  strong: "the research argues you should not ship without this",
+  worth_considering: "worth considering",
+  optional: "optional",
+};
+
+/** The one place a research suggestion can become a feature.
+ *
+ *  Deliberately a separate act from the annotation above it. MVP Scope reports
+ *  what the evidence says about the plan the founder locked; it must not edit
+ *  that plan, or they lose the ability to see which decisions were theirs. So
+ *  these stay proposals until ticked, and what gets ticked is recorded apart
+ *  from the plan rather than folded into it. */
+function Adoption({ projectId, sections, phases, adoptions, busy, run }: ChapterProps) {
+  const scope = (sections?.sections ?? []).find((s) => s.key === "mvp_scope" && s.status === "done");
+  const offered = (scope?.content.missing as Recommendation[] | undefined) ?? [];
+
+  const adopted = useMemo(
+    () => new Set((adoptions?.adopted ?? []).map((a) => a.text)),
+    [adoptions],
+  );
+  const [ticked, setTicked] = useState<Set<string>>(adopted);
+  // The server is the truth; re-sync whenever it changes underneath.
+  useEffect(() => setTicked(adopted), [adopted]);
+
+  const locked = !!phases["product"]?.locked;
+  const dirty =
+    ticked.size !== adopted.size || [...ticked].some((t) => !adopted.has(t));
+
+  /** The Feature Breakdown was written from an older set of ticks, so it does not
+   *  specify what is now adopted. Worth saying plainly — the alternative is a
+   *  blueprint that quietly disagrees with itself. */
+  const breakdown = (sections?.sections ?? []).find((s) => s.key === "feature_breakdown");
+  const stale =
+    !!breakdown &&
+    (adoptions?.adopted ?? []).some((a) => Date.parse(a.adopted_at) > Date.parse(breakdown.created_at));
+
+  if (!scope) return null;
+  if (offered.length === 0) {
+    return (
+      <section className="mt-8 border-t border-[var(--rule-soft)] pt-6">
+        <h3 className="field-label mb-2">Nothing to add</h3>
+        <p className="prose-serif text-[0.97rem] text-[var(--ink-soft)]">
+          The research did not turn up anything the plan is missing. An empty list here is a
+          result, not a gap.
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="mt-8 border-t border-[var(--rule-soft)] pt-6">
+      <h3 className="field-label mb-2">What the research would add</h3>
+      <p className="prose-serif mb-5 max-w-2xl text-[0.97rem] text-[var(--ink-soft)]">
+        Your locked plan is not touched by any of this. Tick anything you want built and it
+        becomes a real feature — specified, drawn and handed to the coding agent alongside your
+        own, and marked so you can always tell which was which.
+      </p>
+
+      <ul className="space-y-3">
+        {offered.map((rec) => {
+          const on = ticked.has(rec.text);
+          return (
+            <li key={rec.text}>
+              <label className="card flex cursor-pointer items-start gap-3" data-on={on}>
+                <input
+                  type="checkbox"
+                  className="mt-1.5 shrink-0 accent-[var(--oxide)]"
+                  checked={on}
+                  disabled={locked || !!busy}
+                  onChange={(e) =>
+                    setTicked((s) => {
+                      const next = new Set(s);
+                      if (e.target.checked) next.add(rec.text);
+                      else next.delete(rec.text);
+                      return next;
+                    })
+                  }
+                />
+                <span className="min-w-0">
+                  <span className="brief text-[1.03rem]">{rec.text}</span>
+                  {rec.strength && (
+                    <span className="stamp ml-2 text-[var(--oxide)]">
+                      {STRENGTH_COPY[rec.strength] ?? rec.strength}
+                    </span>
+                  )}
+                  {rec.because && (
+                    <span className="prose-serif mt-1 block text-[0.95rem]">{rec.because}</span>
+                  )}
+                </span>
+              </label>
+            </li>
+          );
+        })}
+      </ul>
+
+      <div className="mt-5 flex flex-wrap items-center gap-4">
+        {!locked && (
+          <button
+            type="button"
+            className="press"
+            disabled={!dirty || !!busy}
+            onClick={() =>
+              run("adopting…", () => api.setAdoptions(projectId, [...ticked]))
+            }
+          >
+            {ticked.size === 0 ? "add nothing" : `add ${ticked.size} to the MVP`}
+          </button>
+        )}
+        {locked && <p className="stamp">this chapter is approved — the list is frozen</p>}
+        {!locked && dirty && <p className="stamp">unsaved</p>}
+      </div>
+
+      {stale && !dirty && (
+        <p className="stamp mt-3 text-[var(--oxide)]">
+          the feature breakdown was written before this changed — rewrite it to pick these up
+        </p>
+      )}
+    </section>
+  );
+}
+
+/* ---------- what the machine is doing ---------- */
+
+const prettyKey = (k: string) => k.replace(/_/g, " ");
+
+/** Turn a run row into something a person reads.
+ *
+ *  Progress is reported by whoever is doing the work and its shape differs per
+ *  task — the collector publishes its queries, a section group counts itself
+ *  off, a single section reports nothing at all because its name already says
+ *  everything. So the task string is the reliable part and progress only ever
+ *  sharpens it. */
+function describeRun(run: RunRow): { label: string; detail: string; done?: number; total?: number } {
+  const p = run.progress ?? {};
+  const [head, arg] = run.task.split(/:(.*)/);
+
+  if (head === "collect") {
+    const n = p.queries?.length ?? 0;
+    return {
+      label: "Reading the internet",
+      detail:
+        p.current === "fetching" && n > 0
+          ? `${n} searches written — fetching and stripping every result to text`
+          : "writing search queries from your locked plan",
+    };
+  }
+  if (head === "vectorize") {
+    return { label: "Indexing the corpus", detail: "splitting pages into passages and embedding them locally" };
+  }
+  if (head === "research") {
+    return {
+      label: "Working through the question bank",
+      detail: "each question answered only from the passages actually retrieved for it",
+    };
+  }
+  if (head === "section") {
+    return { label: `Writing ${prettyKey(arg ?? "a section")}`, detail: "about fifteen seconds" };
+  }
+  // sections, or sections:a,b — the only task that can report a count.
+  const total = p.total ?? (arg ? arg.split(",").length : undefined);
+  const done = p.done ?? 0;
+  return {
+    label: "Writing sections",
+    detail: p.current ? `on ${prettyKey(p.current)}` : "starting",
+    done,
+    total,
+  };
+}
+
+function elapsed(run: RunRow, now: number): string {
+  const start = Date.parse(run.started_at ?? run.created_at);
+  if (Number.isNaN(start)) return "";
+  const secs = Math.max(0, Math.round((now - start) / 1000));
+  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s`;
+}
+
+/** Replaces the next-move card while a job is running.
+ *
+ *  It reads from the server every couple of seconds, so it survives a refresh
+ *  and tells two tabs the same story. */
+function RunBanner({ run, now }: { run: RunRow; now: number }) {
+  const { label, detail, done, total } = describeRun(run);
+  const queued = run.status === "queued";
+  const pct = total && total > 0 ? Math.round(((done ?? 0) / total) * 100) : null;
+
+  return (
+    <div className="next-card rise" aria-live="polite">
+      <div className="flex flex-wrap items-center justify-between gap-5">
+        <div className="min-w-0">
+          <p className="stamp flex items-center gap-2 text-[var(--oxide)]">
+            <span className="pulse-dot" aria-hidden />
+            {queued ? "starting" : "working"}
+          </p>
+          <p className="lede mt-1.5">
+            {label}
+            {done !== undefined && total ? ` — ${done} of ${total}` : ""}
+          </p>
+          <p className="prose-serif mt-1 max-w-2xl text-[0.98rem]">{queued ? "the job is being handed over" : detail}</p>
+        </div>
+        <div className="shrink-0 text-right">
+          <p className="stamp font-mono text-[var(--ink-soft)]">{elapsed(run, now)}</p>
+        </div>
+      </div>
+
+      {pct !== null && (
+        <div className="mt-4 h-px w-full bg-[var(--rule)]">
+          <div className="h-px bg-[var(--oxide)] transition-[width] duration-500" style={{ width: `${pct}%` }} />
+        </div>
+      )}
+
+      <p className="stamp mt-3">
+        this keeps running whether or not the tab is open — sections appear below as they are written
+      </p>
+    </div>
   );
 }
 
@@ -313,6 +664,7 @@ type ChapterProps = {
   planLocked: boolean;
   written: Set<string>;
   busy: string | null;
+  adoptions: AdoptionsState | null;
   run: (label: string, fn: () => Promise<unknown>) => Promise<void>;
 };
 
@@ -337,7 +689,12 @@ function ChapterView(p: ChapterProps) {
       {chapter.id === "method" && <MethodChapter {...p} />}
 
       {chapter.keys.map((key, i) => (
-        <Scene key={key} sectionKey={key} n={i + 1} {...p} />
+        <Fragment key={key}>
+          <Scene sectionKey={key} n={i + 1} {...p} />
+          {/* Sits directly under the annotation that proposed them: the decision
+              only makes sense next to the argument for it. */}
+          {key === "mvp_scope" && <Adoption {...p} />}
+        </Fragment>
       ))}
 
       {chapter.phase && <Gate phaseName={chapter.phase} {...p} />}
@@ -804,6 +1161,10 @@ function Gate({
   const copy = GATE[phaseName] ?? GATE.foundation;
   const keys = phase?.keys ?? CHAPTERS.find((c) => c.phase === phaseName)?.keys ?? [];
   const label = (phase?.title ?? phaseName).toLowerCase();
+  // Phase titles are mostly bare nouns ("foundation", "market") that need an
+  // article in front. "The Case Against" brings its own, and "rewrite the the
+  // case against" is what happens when you assume they never do.
+  const the = /^(the|a|an)\s/.test(label) ? "" : "the ";
 
   if (phase?.requires && phase.requires_locked === false) return null;
 
@@ -913,7 +1274,7 @@ function Gate({
             })
           }
         >
-          rewrite the {label}
+          rewrite {the}{label}
         </button>
         <button
           type="button"
@@ -1019,7 +1380,7 @@ function nextMove({
     }
     return {
       chapter: c.id,
-      title: `Approve ${c.title.toLowerCase().replace(/\?$/, "")}.`,
+      title: `Approve ${c.approveAs ?? c.title.toLowerCase().replace(/\?$/, "")}.`,
       why: "Every section in this chapter is written. Read it, reject what is wrong, then freeze it so the next chapter can be written against it.",
       action: { label: "approve the chapter", run: () => run("approving…", () => api.approvePhase(id, c.phase!)) },
     };

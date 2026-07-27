@@ -1,0 +1,11 @@
+# gcloud builds submit ignores .gcloudignore, NOT .dockerignore — without this it uploads
+# target/ (multi-GB) and the local fixture database.
+.git/
+target/
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+env.yaml

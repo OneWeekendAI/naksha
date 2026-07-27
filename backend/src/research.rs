@@ -14,14 +14,14 @@ const MIN_SCORE: f32 = 0.25;
 
 /// Locked research is the frozen substrate downstream blueprint sections cite from —
 /// nothing underneath it (pages, chunks, answers, brief) may shift after approval.
-pub async fn ensure_unlocked(db: &sqlx::SqlitePool, project_id: &str, action: &str) -> anyhow::Result<()> {
+pub async fn ensure_unlocked(db: &sqlx::PgPool, project_id: &str, action: &str) -> anyhow::Result<()> {
     crate::gate::RESEARCH.ensure_unlocked(db, project_id, action).await
 }
 
 /// [2] VECTORIZE: chunk every collected page, embed locally, store. Idempotent — wipes and re-chunks.
-pub async fn run_vectorize(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<Value> {
+pub async fn run_vectorize(db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<Value> {
     ensure_unlocked(db, project_id, "re-vectorizing").await?;
-    let pages = sqlx::query("SELECT id, content FROM pages WHERE project_id = ?")
+    let pages = sqlx::query("SELECT id, content FROM pages WHERE project_id = $1")
         .bind(project_id)
         .fetch_all(db)
         .await?;
@@ -42,12 +42,12 @@ pub async fn run_vectorize(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::R
     let embeddings = embedder::embed(chunks.iter().map(|c| c.2.clone()).collect()).await?;
 
     let mut tx = db.begin().await?;
-    sqlx::query("DELETE FROM chunks WHERE project_id = ?").bind(project_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM chunks WHERE project_id = $1").bind(project_id).execute(&mut *tx).await?;
     let now = Utc::now().to_rfc3339();
     for ((page_id, seq, content, words), emb) in chunks.iter().zip(&embeddings) {
         sqlx::query(
             "INSERT INTO chunks (id, project_id, page_id, seq, content, word_count, embedding, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(project_id)
@@ -112,7 +112,7 @@ struct CorpusChunk {
 
 /// [3] QUESTION LOOP + [4] SYNTHESIZE. Wipes previous research for the project and re-runs.
 pub async fn run_research(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     llm: &llm::DeepSeek,
     project_id: &str,
 ) -> anyhow::Result<Value> {
@@ -120,7 +120,7 @@ pub async fn run_research(
     let row = sqlx::query(
         "SELECT p.form, pl.plan FROM projects p
          JOIN plans pl ON pl.project_id = p.id AND pl.locked_at IS NOT NULL
-         WHERE p.id = ? ORDER BY pl.revision DESC LIMIT 1",
+         WHERE p.id = $1 ORDER BY pl.revision DESC LIMIT 1",
     )
     .bind(project_id)
     .fetch_optional(db)
@@ -131,7 +131,7 @@ pub async fn run_research(
 
     let rows = sqlx::query(
         "SELECT c.id, c.content, c.embedding, p.url, p.title
-         FROM chunks c JOIN pages p ON p.id = c.page_id WHERE c.project_id = ?",
+         FROM chunks c JOIN pages p ON p.id = c.page_id WHERE c.project_id = $1",
     )
     .bind(project_id)
     .fetch_all(db)
@@ -153,8 +153,8 @@ pub async fn run_research(
     let (questions, usage) = llm.question_bank(&form, &plan).await?;
     crate::record_call(db, project_id, "question_bank", &usage).await?;
 
-    sqlx::query("DELETE FROM research_answers WHERE project_id = ?").bind(project_id).execute(db).await?;
-    sqlx::query("DELETE FROM research_briefs WHERE project_id = ?").bind(project_id).execute(db).await?;
+    sqlx::query("DELETE FROM research_answers WHERE project_id = $1").bind(project_id).execute(db).await?;
+    sqlx::query("DELETE FROM research_briefs WHERE project_id = $1").bind(project_id).execute(db).await?;
 
     let q_embeddings = embedder::embed(questions.iter().map(|q| q.question.clone()).collect()).await?;
 
@@ -225,7 +225,7 @@ pub async fn run_research(
 
         sqlx::query(
             "INSERT INTO research_answers (id, project_id, seq, question, category, answer, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(project_id)
@@ -260,7 +260,7 @@ pub async fn run_research(
 /// Human gate: revise the brief from stored Q&A only — no re-retrieval, no re-answering.
 /// One LLM call (~$0.002) versus ~$0.014 for a full research re-run.
 pub async fn revise_brief(
-    db: &sqlx::SqlitePool,
+    db: &sqlx::PgPool,
     llm: &llm::DeepSeek,
     project_id: &str,
     feedback: &str,
@@ -285,7 +285,7 @@ pub async fn revise_brief(
 
     let plan: Value = {
         let row = sqlx::query(
-            "SELECT plan FROM plans WHERE project_id = ? AND locked_at IS NOT NULL ORDER BY revision DESC LIMIT 1",
+            "SELECT plan FROM plans WHERE project_id = $1 AND locked_at IS NOT NULL ORDER BY revision DESC LIMIT 1",
         )
         .bind(project_id)
         .fetch_optional(db)
@@ -307,8 +307,8 @@ pub async fn revise_brief(
 }
 
 /// Stored Q&A, minus the bulky `retrieved` list — same payload synthesis originally saw.
-async fn stored_qa(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<Value> {
-    let rows = sqlx::query("SELECT seq, question, category, answer FROM research_answers WHERE project_id = ? ORDER BY seq")
+async fn stored_qa(db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<Value> {
+    let rows = sqlx::query("SELECT seq, question, category, answer FROM research_answers WHERE project_id = $1 ORDER BY seq")
         .bind(project_id)
         .fetch_all(db)
         .await?;

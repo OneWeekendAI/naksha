@@ -37,12 +37,15 @@ fn stage_of(purpose: &str) -> &'static str {
     }
 }
 
-pub async fn measured(db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<Value> {
+pub async fn measured(db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<Value> {
     let rows = sqlx::query(
         "SELECT purpose, model, COUNT(*) AS calls,
-                COALESCE(SUM(total_tokens),0) AS tokens,
+                -- ::BIGINT is load-bearing: Postgres SUM(bigint) returns NUMERIC, which
+                -- decodes to neither i64 nor f64 and panics the handler at runtime.
+                -- SUM(double precision) stays double, so cost_usd needs no cast.
+                COALESCE(SUM(total_tokens),0)::BIGINT AS tokens,
                 COALESCE(SUM(cost_usd),0.0) AS cost
-         FROM llm_calls WHERE project_id = ?
+         FROM llm_calls WHERE project_id = $1
          GROUP BY purpose, model",
     )
     .bind(project_id)

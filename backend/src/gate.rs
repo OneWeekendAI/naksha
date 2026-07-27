@@ -90,6 +90,14 @@ pub const GO_TO_MARKET: GateTable = GateTable {
     noun: "go-to-market",
 };
 
+pub const VERDICT: GateTable = GateTable {
+    table: "phase_gates",
+    content_col: "content",
+    has_dismissed: true,
+    scope: Some(("phase", "verdict")),
+    noun: "verdict",
+};
+
 pub const HANDOFF: GateTable = GateTable {
     table: "phase_gates",
     content_col: "content",
@@ -109,11 +117,15 @@ pub struct Revision {
 }
 
 impl GateTable {
-    /// `WHERE project_id = ?` plus the scope discriminator when present.
-    fn where_clause(&self) -> String {
+    /// `WHERE project_id = $n` plus the scope discriminator when present. Postgres
+    /// placeholders are positional by number rather than by order of appearance, so
+    /// every caller that composes this fragment has to say which number it starts at.
+    /// The scope value is a compile-time const from the GateTable descriptor, not user
+    /// input, which is why it is interpolated rather than bound.
+    fn where_clause(&self, n: usize) -> String {
         match self.scope {
-            Some((col, val)) => format!("project_id = ? AND {col} = '{val}'"),
-            None => "project_id = ?".to_string(),
+            Some((col, val)) => format!("project_id = ${n} AND {col} = '{val}'"),
+            None => format!("project_id = ${n}"),
         }
     }
 
@@ -121,14 +133,14 @@ impl GateTable {
         if self.has_dismissed { ", dismissed" } else { "" }
     }
 
-    pub async fn history(&self, db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<Vec<Revision>> {
+    pub async fn history(&self, db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<Vec<Revision>> {
         let sql = format!(
             "SELECT revision, {content}, feedback, created_at, locked_at{dis} FROM {table}
              WHERE {where_} ORDER BY revision",
             content = self.content_col,
             dis = self.dismissed_col(),
             table = self.table,
-            where_ = self.where_clause(),
+            where_ = self.where_clause(1),
         );
         let rows = sqlx::query(&sql).bind(project_id).fetch_all(db).await?;
 
@@ -153,11 +165,11 @@ impl GateTable {
         Ok(out)
     }
 
-    pub async fn is_locked(&self, db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<bool> {
+    pub async fn is_locked(&self, db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<bool> {
         let sql = format!(
             "SELECT 1 FROM {table} WHERE {where_} AND locked_at IS NOT NULL LIMIT 1",
             table = self.table,
-            where_ = self.where_clause(),
+            where_ = self.where_clause(1),
         );
         Ok(sqlx::query(&sql).bind(project_id).fetch_optional(db).await?.is_some())
     }
@@ -166,7 +178,7 @@ impl GateTable {
     /// the sentence "…; {action} would change …".
     pub async fn ensure_unlocked(
         &self,
-        db: &sqlx::SqlitePool,
+        db: &sqlx::PgPool,
         project_id: &str,
         action: &str,
     ) -> anyhow::Result<()> {
@@ -179,11 +191,11 @@ impl GateTable {
         Ok(())
     }
 
-    pub async fn next_revision(&self, db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<i64> {
+    pub async fn next_revision(&self, db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<i64> {
         let sql = format!(
             "SELECT COALESCE(MAX(revision), 0) AS r FROM {table} WHERE {where_}",
             table = self.table,
-            where_ = self.where_clause(),
+            where_ = self.where_clause(1),
         );
         let row = sqlx::query(&sql).bind(project_id).fetch_one(db).await?;
         Ok(row.get::<i64, _>("r") + 1)
@@ -192,21 +204,31 @@ impl GateTable {
     /// Insert a new revision. `dismissed` is ignored for tables without the column.
     pub async fn insert(
         &self,
-        db: &sqlx::SqlitePool,
+        db: &sqlx::PgPool,
         project_id: &str,
         revision: i64,
         content: &Value,
         dismissed: &[String],
     ) -> anyhow::Result<()> {
+        // Five fixed columns, then the two optional ones take the next numbers in bind order.
+        let mut n = 5;
+        let (dis_col, dis_ph) = if self.has_dismissed {
+            n += 1;
+            (", dismissed".to_string(), format!(", ${n}"))
+        } else {
+            (String::new(), String::new())
+        };
         let (scope_col, scope_ph, scope_val) = match self.scope {
-            Some((col, val)) => (format!(", {col}"), ", ?".to_string(), Some(val)),
+            Some((col, val)) => {
+                n += 1;
+                (format!(", {col}"), format!(", ${n}"), Some(val))
+            }
             None => (String::new(), String::new(), None),
         };
-        let (dis_col, dis_ph) = if self.has_dismissed { (", dismissed", ", ?") } else { ("", "") };
 
         let sql = format!(
             "INSERT INTO {table} (id, project_id, revision, {content_col}, created_at{dis_col}{scope_col})
-             VALUES (?, ?, ?, ?, ?{dis_ph}{scope_ph})",
+             VALUES ($1, $2, $3, $4, $5{dis_ph}{scope_ph})",
             table = self.table,
             content_col = self.content_col,
         );
@@ -232,17 +254,21 @@ impl GateTable {
     /// list of items that were rejected.
     pub async fn attach_reaction(
         &self,
-        db: &sqlx::SqlitePool,
+        db: &sqlx::PgPool,
         project_id: &str,
         revision: i64,
         feedback: &str,
         dismissed: &[String],
     ) -> anyhow::Result<()> {
-        let set = if self.has_dismissed { "feedback = ?, dismissed = ?" } else { "feedback = ?" };
+        // Bind order is feedback, [dismissed], project_id, revision — so the WHERE clause
+        // starts after however many SET placeholders there are.
+        let (set, n) =
+            if self.has_dismissed { ("feedback = $1, dismissed = $2", 2) } else { ("feedback = $1", 1) };
         let sql = format!(
-            "UPDATE {table} SET {set} WHERE {where_} AND revision = ?",
+            "UPDATE {table} SET {set} WHERE {where_} AND revision = ${rev}",
             table = self.table,
-            where_ = self.where_clause(),
+            where_ = self.where_clause(n + 1),
+            rev = n + 2,
         );
         let mut q = sqlx::query(&sql).bind(feedback);
         if self.has_dismissed {
@@ -254,20 +280,18 @@ impl GateTable {
 
     /// Lock the latest revision. Errors if there is nothing to lock or it is already
     /// locked, so a double-approve is refused rather than silently succeeding.
-    pub async fn lock(&self, db: &sqlx::SqlitePool, project_id: &str) -> anyhow::Result<String> {
+    pub async fn lock(&self, db: &sqlx::PgPool, project_id: &str) -> anyhow::Result<String> {
         let now = Utc::now().to_rfc3339();
         let sql = format!(
-            "UPDATE {table} SET locked_at = ? WHERE {where_} AND locked_at IS NULL
+            "UPDATE {table} SET locked_at = $1 WHERE {where_} AND locked_at IS NULL
              AND revision = (SELECT MAX(revision) FROM {table} WHERE {where_})",
             table = self.table,
-            where_ = self.where_clause(),
+            // Postgres lets one placeholder appear twice, so project_id is bound once
+            // even though the fragment is interpolated into both the outer WHERE and
+            // the subquery. SQLite needed two binds for the same value.
+            where_ = self.where_clause(2),
         );
-        let res = sqlx::query(&sql)
-            .bind(&now)
-            .bind(project_id)
-            .bind(project_id)
-            .execute(db)
-            .await?;
+        let res = sqlx::query(&sql).bind(&now).bind(project_id).execute(db).await?;
         if res.rows_affected() == 0 {
             return Err(anyhow!(
                 "nothing to approve: no {noun} found, or it is already locked",
@@ -275,5 +299,82 @@ impl GateTable {
             ));
         }
         Ok(now)
+    }
+}
+
+/// Postgres placeholder numbering for the composed SQL above is computed, not literal:
+/// the WHERE fragment's `$n` depends on how many SET/VALUES placeholders precede it, and
+/// that count varies with `has_dismissed` and `scope`. A wrong number is not a compile
+/// error — sqlx builds these strings at runtime — so each descriptor shape is exercised
+/// against a real database here.
+///
+/// Requires DATABASE_URL; skips (rather than fails) without one, so `cargo test` on a
+/// machine with no Postgres stays green.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn pool() -> Option<sqlx::PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.ok()
+    }
+
+    /// Every gate shape: PLAN (neither), RESEARCH (dismissed only),
+    /// FOUNDATION (dismissed + scope, sharing phase_gates with five other gates).
+    async fn round_trip(db: &sqlx::PgPool, gate: &GateTable, project_id: &str) {
+        let noun = gate.noun;
+        assert_eq!(gate.next_revision(db, project_id).await.unwrap(), 1, "{noun}: first revision");
+
+        gate.insert(db, project_id, 1, &json!({"v": 1}), &["rejected item".into()]).await.unwrap();
+        assert_eq!(gate.next_revision(db, project_id).await.unwrap(), 2, "{noun}: after insert");
+        assert!(!gate.is_locked(db, project_id).await.unwrap(), "{noun}: not locked yet");
+
+        // The reaction lands on the revision it corrected, not on the new one.
+        gate.attach_reaction(db, project_id, 1, "wrong currency", &["rejected item".into()]).await.unwrap();
+        gate.insert(db, project_id, 2, &json!({"v": 2}), &[]).await.unwrap();
+
+        let hist = gate.history(db, project_id).await.unwrap();
+        assert_eq!(hist.len(), 2, "{noun}: two revisions");
+        assert_eq!(hist[0].feedback.as_deref(), Some("wrong currency"), "{noun}: feedback on rev 1");
+        assert_eq!(hist[1].feedback, None, "{noun}: rev 2 unreacted");
+        assert_eq!(hist[1].content, json!({"v": 2}), "{noun}: content round-trips");
+        if gate.has_dismissed {
+            assert_eq!(hist[0].dismissed, vec!["rejected item".to_string()], "{noun}: dismissed stored");
+        }
+
+        // lock() reuses one placeholder in both the WHERE and the MAX() subquery.
+        gate.lock(db, project_id).await.unwrap();
+        assert!(gate.is_locked(db, project_id).await.unwrap(), "{noun}: locked");
+        assert!(gate.lock(db, project_id).await.is_err(), "{noun}: double-approve refused");
+        assert!(gate.ensure_unlocked(db, project_id, "editing").await.is_err(), "{noun}: guard fires");
+    }
+
+    #[tokio::test]
+    async fn gate_shapes_round_trip_on_postgres() {
+        let Some(db) = pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let project_id = format!("test-{}", Uuid::new_v4());
+        sqlx::query("INSERT INTO projects (id, created_at, form) VALUES ($1, $2, '{}')")
+            .bind(&project_id)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&db)
+            .await
+            .unwrap();
+
+        round_trip(&db, &PLAN, &project_id).await;
+        round_trip(&db, &RESEARCH, &project_id).await;
+        round_trip(&db, &FOUNDATION, &project_id).await;
+
+        // Scoped gates share one table: locking foundation must leave market alone.
+        assert!(!MARKET.is_locked(&db, &project_id).await.unwrap(), "scope discriminator leaked");
+        round_trip(&db, &MARKET, &project_id).await;
+
+        for t in ["phase_gates", "research_briefs", "plans", "projects"] {
+            let col = if t == "projects" { "id" } else { "project_id" };
+            sqlx::query(&format!("DELETE FROM {t} WHERE {col} = $1")).bind(&project_id).execute(&db).await.unwrap();
+        }
     }
 }

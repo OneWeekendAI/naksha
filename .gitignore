@@ -15,3 +15,7 @@ node_modules/
 
 # misc
 .DS_Store
+
+# deploy secrets
+backend/env.yaml
+*.log

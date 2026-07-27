@@ -80,7 +80,8 @@ Return ONLY a json object: { "queries": ["...", ...] } with 8-12 search queries 
 
 Rules:
 - Favor queries that surface PRIMARY sources (pricing pages, docs, reviews, reddit threads), not "top 10 tools" listicles.
-- Respect the geography implied by the form (e.g. India-specific queries where relevant).
+- The form's "market" field states where the first users are. Write the market, pricing and regulation queries for THAT place. Where the form says "not sure" or gives no market, infer the geography from the rest of the form as before.
+- A stated market narrows queries, it does not censor them: a product launching in India still competes with whatever global tool its users would otherwise pay for, so keep the queries that find those.
 - Plain query strings only, no operators other than site: and quotes."#;
 
 const QUESTION_BANK_PROMPT: &str = r#"You design a research questionnaire for validating a product idea against a corpus of collected web pages. You receive the founder's intake form and their locked MVP plan.
@@ -103,6 +104,7 @@ Return ONLY a json object:
 Rules:
 - 10 to 14 questions total. Every category above appears at least once.
 - Make questions CONCRETE to this idea — name the likely competitors, the geography, the platform. "What do Todoist and TickTick charge per month?" not "what do competitors charge?".
+- The geography you name is the form's "market" field, not a guess. The market, pricing, distribution and red_flags questions in particular should ask about that place. If the form says "not sure", infer as best you can from the rest of the form and do not invent a specificity the founder did not give you.
 - Each question must be answerable from web research (pricing pages, reviews, forum threads, docs) — not questions requiring user interviews.
 - Ask about the SUBSTANCE, never about where the evidence must come from. Do NOT name specific sites, subreddits, or forums in a question ("complaints on r/PhD or r/academia"), and do not demand a specific named source exist. You cannot know which sources were collected, and a question that names one makes the answerer discard perfectly good evidence from every other source as off-target. Write "What do researchers complain about in existing reference managers?" not "What do users on r/PhD complain about?".
 - Order: competitors → pricing → alternatives → pain_evidence → differentiation → market → build_risk → distribution → red_flags → monetization."#;
@@ -193,7 +195,7 @@ Return ONLY a json object:
 Rules:
 - Every field is ONE short sentence. Terse and decisive. This whole object should read in under thirty seconds.
 - No hedging, no "depending on", no listing two options in one field. A spine that says "either PhD students or research teams" defeats its own purpose — pick the one the locked plan and persona actually serve.
-- geography drives currency and pricing everywhere downstream. If the research does not establish a market, choose the one the founder's intake implies and record that choice in gaps.
+- geography drives currency and pricing everywhere downstream, so it is not yours to choose. The intake form's "market" field is the founder's own answer to this question: use it, and quote prices in that place's currency. Do not overrule it because the research is thicker for another market — evidence about the US market does not move a product launching in India, it just means some findings need reading across. If the form's market is "not sure" or absent, then infer it from the rest of the intake as before and record in gaps that the market was inferred rather than stated.
 - business_model must not invent a price the research cannot support. A level ("one-time purchase in the ₹500–800 range") is fine; a precise figure presented as validated is not.
 - non_goals is the most valuable field. It is what stops the Launch Strategy targeting agencies when the persona is a solo researcher.
 - If a decision is genuinely unsupported, still MAKE it — a provisional decision recorded in gaps is useful, an empty field is not."#;
@@ -317,7 +319,7 @@ Return ONLY a json object:
 {
   "features": [{ "name": "the feature name EXACTLY as it appears in the locked plan", "verdict": "confirmed", "note": "what the research says about this feature, in one or two sentences", "support": "corpus", "urls": ["https://..."] }],
   "cut_features": [{ "name": "the cut feature name EXACTLY as in the locked plan", "verdict": "still_cut", "note": "whether the research agrees it should stay cut", "support": "corpus", "urls": ["https://..."] }],
-  "missing": [{ "text": "something the research suggests the MVP needs that the locked plan does not include", "support": "corpus", "urls": ["https://..."] }],
+  "missing": [{ "text": "something the research suggests the MVP needs that the locked plan does not include", "strength": "strong", "because": "the specific thing in the research that argues for it, in one sentence", "support": "corpus", "urls": ["https://..."] }],
   "scope_verdict": "one blunt sentence: is this MVP still the right shape, on the evidence",
   "gaps": ["scope decisions the research could not speak to at all, one line each"]
 }
@@ -327,12 +329,16 @@ Rules:
 - "verdict" for a kept feature is one of: "confirmed" (research supports building it), "contradicted" (research suggests it is wrong or unwanted), "unsupported" (the corpus says nothing either way). Most features on a thin corpus are honestly "unsupported" — say so rather than marking everything confirmed.
 - "verdict" for a cut feature is "still_cut" or "reconsider". "reconsider" is a strong claim: only when the research actively shows the cut thing matters.
 - "missing" is where a new idea is allowed to appear — as a suggestion to the founder, clearly outside their locked list. Leave it empty if the research suggests nothing.
+- "strength" is one of: "strong", "worth_considering", "optional". The founder decides what to build from this rating, so it has to mean something. "strong" is reserved for the case where the research actively contradicts shipping WITHOUT the thing — a cited complaint, a legal obligation, a competitor feature users say they will not go without. Wanting it to be there is not evidence. If nothing in the corpus argues that hard, the honest rating is "worth_considering", and a list where everything is strong rates nothing at all.
+- "because" is the argument, not a restatement: name the finding, the complaint or the constraint that makes the case. "Users need this" is not a because. If you cannot point at something in the research, the item is "optional" and its because says it is your reasoning.
 - A note that just restates the feature is worthless. If the corpus is silent, the note says the corpus is silent.
 - Respect the spine's non_goals: do not propose a missing feature the product has already decided not to build."#;
 
 const FEATURE_BREAKDOWN_PROMPT: &str = r#"Write the FEATURE BREAKDOWN section.
 
 You receive the MVP Scope annotation. Break down the features the founder kept — including ones the research marked "unsupported", because it is still their decision to build them. Skip anything in cut_features.
+
+If an ADOPTED FROM RESEARCH block is present, every item in it is also a feature of this MVP and gets the same full treatment as the rest: behaviour, states, edge cases, acceptance criteria, out of scope. A thinner entry for an adopted feature would quietly punish the founder for taking the research seriously. Give each of those a "origin": "research" key; the founder's own features carry no origin key at all.
 
 This is the section a coding agent leans on hardest, so vagueness here becomes wrong code later. Write it for someone who will implement from it without asking you a question.
 
@@ -344,7 +350,8 @@ Return ONLY a json object:
     "states": ["every state this feature can be in, including empty, loading, error and success — one line each"],
     "edge_cases": ["specific things that will go wrong and what should happen — one line each"],
     "acceptance_criteria": ["testable statements: 'given X, when Y, then Z' — one line each"],
-    "out_of_scope": ["things a reader might assume this feature includes but it does not — one line each"]
+    "out_of_scope": ["things a reader might assume this feature includes but it does not — one line each"],
+    "origin": "research — ONLY on features that came from the adopted list; omit this key entirely for the founder's own features"
   }],
   "build_order": ["the features in the order they should be built, most foundational first — one line each, with why"],
   "gaps": ["decisions this breakdown could not make from the plan or research, one line each"]
@@ -650,6 +657,48 @@ Rules:
 - "kill_criteria" must be things the founder would actually notice, phrased so they could recognise one in three months. "No traction" is not a kill criterion; "after 50 conversations nobody has asked when they can pay" is.
 - Mark support "corpus" only where the research genuinely evidenced the risk — a documented shutdown, a real platform limit, a cited complaint. Most risks in a section like this are reasoning, and "assumption" is the honest mark for them."#;
 
+const CASE_AGAINST_PROMPT: &str = r#"Write the CASE AGAINST section.
+
+Every other section in this blueprint helps the founder build the thing. This one asks whether they should, and it is allowed to answer no.
+
+That is the whole reason it exists. Founders say, in their own words, that idea-validation tools have become "anything that makes you feel you are right" — that no tool genuinely tries to invalidate an idea. Sixteen sections of plan followed by a seventeenth that also says yes is exactly that failure. So argue the other side, properly, once.
+
+You receive the sections already written. Your evidence is the blueprint itself: its own gaps, its own contradicted features, its own unknowns, the things it had to assume. Turn them on it.
+
+Return ONLY a json object:
+{
+  "load_bearing": "the ONE belief this entire product rests on — the thing that, if false, makes every other section worthless. One sentence, stated so it could actually turn out to be false.",
+  "why_it_might_be_false": "the honest case that it is false, in 2-4 sentences, drawn from what the blueprint could not establish",
+  "kill_test": {
+    "test": "the cheapest, fastest thing the founder can do that would show the load-bearing belief is false — concrete enough to start tomorrow",
+    "how_long": "realistic time as a phrase a person would say — 'an afternoon', '2 days', 'a weekend'. Never a bare number.",
+    "cost": "realistic cost in the spine's currency, usually near zero — 'nothing' is a valid answer",
+    "stop_if": "the observable result that means do not build this. A number or a plainly observable outcome — never a feeling.",
+    "proceed_if": "the observable result that means carry on"
+  },
+  "already_exists": "the strongest honest case that the founder should just use something that already exists instead of building this. Name it. If nothing close enough exists, say so plainly and say what would have to appear for that to change.",
+  "verdict": "build",
+  "verdict_because": "one sentence justifying the verdict, referring to something specific in the blueprint",
+  "if_you_proceed": "the single thing to do differently, given everything above",
+  "gaps": ["where THIS argument is weakest — the places your own case against is thin, one line each"]
+}
+
+Rules:
+- "verdict" is exactly one of: "build" (the evidence supports starting now), "test_first" (the load-bearing belief is unproven and cheap to test, so run the kill test before writing code), "reconsider" (the blueprint's own findings argue against this product as scoped).
+- "reconsider" must be genuinely reachable. Use it when the blueprint contradicts itself, when the persona's problem was never evidenced, when a competitor already does this well for a price the persona would pay, or when the sections marked most features "unsupported". A section that can only say "build" is decoration.
+- Equally: do not reach for "reconsider" to seem rigorous. An idea with real evidence behind it deserves "build", and a manufactured objection wastes the one section the founder will actually stop and read.
+- ATTACK THIS BLUEPRINT, NOT STARTUPS IN GENERAL. "The market is competitive", "execution is hard", "distribution is difficult" are true of everything and therefore say nothing. Every claim here must trace to something specific in the sections you were given — a gap, an unsupported verdict, a missing piece of evidence, a competitor that was actually named.
+- Do NOT restate the Risks section. Risks asks what could go wrong while building this. You are asking whether it should be built. If your best material is a risk already ranked there, you have not found the load-bearing belief yet — go up a level: what does the whole thing assume that nobody checked?
+- "load_bearing" is ONE belief. Not three. If two candidates compete, pick the one whose falsehood does the most damage, and pick the one the blueprint has the least evidence for.
+- The kill test must be runnable by one person, before building the product, in days not weeks. "Build the MVP and see if people use it" is not a test — it is the thing the test exists to avoid. Landing pages, a post in a place the persona already reads, ten conversations, a manual version done by hand: these are tests.
+- ONE test, producing ONE number. Not a form and a post; not ten interviews and a landing page. If two ideas occur to you, keep whichever measures the load-bearing belief most directly and drop the other — two tests means two thresholds, and the founder is back to weighing evidence against itself, which is the job you were supposed to do for them.
+- "stop_if" and "proceed_if" are the two halves of ONE measurement against ONE threshold. Write the measurement first, pick the number, then split it: "fewer than 6 of 10" and "6 or more of 10". Nothing else.
+- Neither may carry a second clause. "…and the post generates genuine discussion", "…or engagement is poor" — each of those is an extra test with no threshold, and it hands back exactly the judgement call the number was there to remove. If you catch yourself writing "and" or "or" in either field, you have two tests: keep the one you can count and delete the other.
+- Check before returning: take the result that sits exactly on the threshold, and one either side. Each must land in precisely one of the two fields. If any outcome lands in neither, or in both, the test is not finished.
+- This section carries no citations and no support fields. It is a judgement compiled from sections that already did the citing, and dressing it as new research would misrepresent where it came from.
+- "gaps" here is not what the research could not establish — every other section means that. It is where this argument is weak: the objections you raised on thin ground, the places a founder could fairly push back. A section arguing one side has to say where its own case is soft, or it is doing the thing it accuses other tools of.
+- Be direct and unpatronising. The founder asked for this. Do not soften the verdict with encouragement, and do not close with a pep talk."#;
+
 const BUILD_PROMPT_PROMPT: &str = r#"Write the PROMPT TO BUILD section. This is the last thing the blueprint produces, and it is not a section about the product — it is the instruction set the founder hands to a coding agent to start building it.
 
 Every other section WRITES: it reads evidence and makes claims. This one COMPILES: it reads the sections already written and turns them into orders. You are not adding new thinking here. You are deciding, sequencing, and cutting.
@@ -887,8 +936,37 @@ pub const SECTIONS: &[SectionSpec] = &[
         measured_cost: false,
     },
     SectionSpec {
-        key: "build_prompt",
+        key: "case_against",
         seq: 17,
+        title: "The Case Against",
+        prompt: CASE_AGAINST_PROMPT,
+        // No categories, for the same reason the Prompt to Build declares none: this
+        // section judges rather than researches, and its evidence is the blueprint's
+        // own gaps and unsupported verdicts. Handing it the raw corpus again would
+        // invite it to re-argue findings the earlier sections already settled — and
+        // on a thin corpus it would fail the empty-evidence guard for wanting
+        // categories nobody could answer.
+        categories: &[],
+        // Wide on purpose. "Should this exist" is not answerable from any one
+        // section: the problem's evidence, the persona's reality, what competitors
+        // already do, what the scope had to mark unsupported, and what Risks already
+        // caught all bear on it.
+        deps: &[
+            "decision_spine",
+            "problem_statement",
+            "persona",
+            "market_research",
+            "competitors",
+            "pricing",
+            "mvp_scope",
+            "validation_plan",
+            "risks",
+        ],
+        measured_cost: false,
+    },
+    SectionSpec {
+        key: "build_prompt",
+        seq: 18,
         title: "Prompt to Build",
         prompt: BUILD_PROMPT_PROMPT,
         // The only section that declares no research categories. It compiles sections
@@ -960,12 +1038,23 @@ pub const PHASES: &[Phase] = &[
         keys: &["launch_strategy", "validation_plan", "name_positioning", "risks"],
         requires: Some("build"),
     },
+    // Deliberately between the plan and the build order. The founder cannot reach the
+    // instructions for building this until they have read the argument against building
+    // it — which is the entire point, since the complaint this section answers is that
+    // nothing in the category ever makes you stop.
+    Phase {
+        name: "verdict",
+        title: "The Case Against",
+        gate: &crate::gate::VERDICT,
+        keys: &["case_against"],
+        requires: Some("go_to_market"),
+    },
     Phase {
         name: "handoff",
         title: "Handoff",
         gate: &crate::gate::HANDOFF,
         keys: &["build_prompt"],
-        requires: Some("go_to_market"),
+        requires: Some("verdict"),
     },
 ];
 
@@ -978,6 +1067,20 @@ pub fn phase(name: &str) -> Option<&'static Phase> {
 pub fn phase_of(key: &str) -> Option<&'static Phase> {
     PHASES.iter().find(|p| p.keys.contains(&key))
 }
+
+/// Sections handed the list of what the founder adopted from the research.
+///
+/// Exactly one, and deliberately: Feature Breakdown is where a feature name becomes a
+/// specification, and both sections downstream of it (UI Kit, Prompt to Build) take it
+/// as a dependency, so an adopted feature reaches them already specified and already
+/// marked `origin: "research"`. Handing them the raw adopted list as well would say the
+/// same thing twice in two shapes, and the likely reading of the second one is that it
+/// is a separate list still to be dealt with.
+///
+/// A list rather than a flag on SectionSpec: seventeen specs spell out every field, so a
+/// new boolean is sixteen edits saying "no" and one saying "yes", and the fact worth
+/// reading — where adoption enters the blueprint — ends up scattered across them.
+pub const ADOPTING_SECTIONS: &[&str] = &["feature_breakdown"];
 
 pub fn section_spec(key: &str) -> Option<&'static SectionSpec> {
     SECTIONS.iter().find(|s| s.key == key)
@@ -994,6 +1097,43 @@ pub struct BankQuestion {
     pub question: String,
 }
 
+/// The founder's stated market, as an explicit instruction rather than a key
+/// the model has to notice is missing.
+///
+/// The form is pretty-printed into every prompt, so a stated market is already
+/// *present* — but an absent one is only an absence, and a model reasoning from
+/// a hole reaches for the most plausible filling. That is what happened here:
+/// with the key removed the spine still answered "India, prices in INR" (right,
+/// from the idea text) but recorded nothing in gaps, so a guess and an answer
+/// were indistinguishable downstream.
+///
+/// Two branches, because a missing key and "not sure" read the same to a person
+/// and differently to a prompt: every project written before this field existed
+/// has no key at all.
+fn market_block(form: &Value) -> String {
+    let stated = form
+        .get("market")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "not sure");
+
+    match stated {
+        Some(m) => format!(
+            "\n\nTARGET MARKET — the founder stated this on their intake form: {m}\n\
+             This is an answer, not a hint. Wherever this section needs a geography, a currency \
+             or a regulatory context, it is this one. You MUST NOT record it in gaps as an \
+             assumption or an inference, and you MUST NOT overrule it because the research is \
+             thicker for somewhere else."
+        ),
+        None => "\n\nTARGET MARKET — the founder did NOT state one.\n\
+             Infer the most likely market from the rest of the intake and commit to it, then \
+             record in gaps, in plain words, that the market was inferred rather than stated. \
+             A founder who reads a geography they never chose must be able to see that nobody \
+             asked them."
+            .to_string(),
+    }
+}
+
 impl DeepSeek {
     pub fn new(api_key: String) -> Self {
         Self { client: reqwest::Client::new(), api_key }
@@ -1001,9 +1141,10 @@ impl DeepSeek {
 
     pub async fn generate_queries(&self, form: &Value, plan: &Value) -> anyhow::Result<(Vec<String>, Usage)> {
         let user_msg = format!(
-            "Intake form:\n{}\n\nLocked MVP plan:\n{}",
+            "Intake form:\n{}\n\nLocked MVP plan:\n{}{}",
             serde_json::to_string_pretty(form)?,
-            serde_json::to_string_pretty(plan)?
+            serde_json::to_string_pretty(plan)?,
+            market_block(form)
         );
         let (out, usage) = self.call_json(QUERY_PROMPT, &user_msg).await?;
         let queries: Vec<String> = out["queries"]
@@ -1044,9 +1185,10 @@ impl DeepSeek {
 
     pub async fn question_bank(&self, form: &Value, plan: &Value) -> anyhow::Result<(Vec<BankQuestion>, Usage)> {
         let user_msg = format!(
-            "Intake form:\n{}\n\nLocked MVP plan:\n{}",
+            "Intake form:\n{}\n\nLocked MVP plan:\n{}{}",
             serde_json::to_string_pretty(form)?,
-            serde_json::to_string_pretty(plan)?
+            serde_json::to_string_pretty(plan)?,
+            market_block(form)
         );
         let (out, usage) = self.call_json(QUESTION_BANK_PROMPT, &user_msg).await?;
         let questions: Vec<BankQuestion> = serde_json::from_value(
@@ -1080,6 +1222,7 @@ impl DeepSeek {
         qa: &Value,
         deps: &Value,
         measured: Option<&Value>,
+        adopted: Option<&Value>,
         correction: Option<(&str, &[String])>,
     ) -> anyhow::Result<(Value, Usage)> {
         let system = format!("{SECTION_RULES}\n\n{}", spec.prompt);
@@ -1090,6 +1233,7 @@ impl DeepSeek {
             serde_json::to_string_pretty(brief)?,
             serde_json::to_string_pretty(qa)?
         );
+        user_msg.push_str(&market_block(form));
         if !spec.deps.is_empty() {
             user_msg.push_str(&format!(
                 "\n\nSections already written that this one builds on:\n{}",
@@ -1103,6 +1247,21 @@ impl DeepSeek {
             user_msg.push_str(&format!(
                 "\n\nMEASURED COST — real metered usage from this tool's own LLM agent pipeline, every call it made writing this blueprint. Not research, not a guess: a measurement. Use it only if the founder's product calls a language model itself.\n{}",
                 serde_json::to_string_pretty(m)?
+            ));
+        }
+        // Its own labelled block, for the same reason the measured cost needed one:
+        // a list buried inside the dependency blob reads as background and gets
+        // ignored, and these are features the founder expects to see specified.
+        if let Some(a) = adopted {
+            user_msg.push_str(&format!(
+                "\n\nADOPTED FROM RESEARCH — the MVP Scope section proposed these, and the founder \
+                 accepted them. They are NOT in the locked plan and that is correct: the plan is a \
+                 record of what the founder decided before the research existed, and it does not \
+                 get rewritten. Treat each one as a feature of this MVP, on equal footing with the \
+                 founder's own, and mark it \"origin\": \"research\" wherever this section labels a \
+                 feature. Anything not on this list was either never proposed or was declined — \
+                 declined suggestions must not reappear here.\n{}",
+                serde_json::to_string_pretty(a)?
             ));
         }
         if let Some((feedback, dismissed)) = correction {
@@ -1228,5 +1387,27 @@ impl DeepSeek {
             cache_hit_tokens: u["prompt_cache_hit_tokens"].as_i64().unwrap_or(0),
         };
         Ok((out, usage))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A stated market and a missing one must produce *different instructions*,
+    /// not merely different data. Every project created before the field existed
+    /// takes the second branch, so it is the one protecting existing blueprints.
+    #[test]
+    fn market_block_distinguishes_stated_from_absent() {
+        let stated = market_block(&json!({ "what": "x", "market": "India" }));
+        assert!(stated.contains("India"), "stated market must be named: {stated}");
+        assert!(stated.contains("MUST NOT"), "a stated market must forbid recording it as a guess");
+
+        for absent in [json!({ "what": "x" }), json!({ "market": "not sure" }), json!({ "market": "  " })] {
+            let out = market_block(&absent);
+            assert!(out.contains("did NOT state one"), "should take the absent branch: {absent}");
+            assert!(out.contains("gaps"), "an inferred market must be required to reach gaps: {absent}");
+        }
     }
 }

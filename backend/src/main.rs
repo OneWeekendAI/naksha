@@ -1,9 +1,12 @@
+mod adoptions;
 mod collector;
 mod cost;
+mod db;
 mod embedder;
 mod gate;
 mod llm;
 mod research;
+mod runs;
 mod sections;
 
 use anyhow::Context;
@@ -17,12 +20,12 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Row, sqlite::SqlitePoolOptions};
+use sqlx::Row;
 use std::sync::Arc;
 use uuid::Uuid;
 
 struct AppState {
-    db: sqlx::SqlitePool,
+    db: sqlx::PgPool,
     llm: llm::DeepSeek,
 }
 
@@ -46,17 +49,31 @@ type Result<T> = std::result::Result<T, AppError>;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
-    let _ = dotenvy::from_path(format!("{root}/.env"));
+    // Local dev reads ../.env; in Cloud Run every one of these arrives as an env var
+    // from Secret Manager, and from_path failing is the normal case there.
+    let _ = dotenvy::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../.env"));
+
+    // Runs during `docker build` to pull the embedding model into the image. Needs neither
+    // a database nor an API key, so it is handled before either is required.
+    if std::env::args().nth(1).as_deref() == Some("warm-cache") {
+        embedder::embed(vec!["warm the model cache".into()]).await?;
+        println!("model cache warmed");
+        return Ok(());
+    }
+
     let api_key = std::env::var("DEEPSEEK_API_KEY").context("DEEPSEEK_API_KEY not set")?;
 
-    let db = SqlitePoolOptions::new()
-        .connect(&format!("sqlite:{root}/backend/data/naksha.db?mode=rwc"))
-        .await?;
-    sqlx::raw_sql(include_str!("schema.sql")).execute(&db).await?;
-    migrate(&db).await?;
+    let db = db::connect().await?;
+    let llm = llm::DeepSeek::new(api_key);
 
-    let state = Arc::new(AppState { db, llm: llm::DeepSeek::new(api_key) });
+    // Same binary, two entrypoints. `serve` is the Cloud Run service; `run-task` is the
+    // Cloud Run job, which does one unit of pipeline work and exits. They share an image
+    // so the prompts, SECTION_RULES and the phase catalogue cannot drift apart.
+    if std::env::args().nth(1).as_deref() == Some("run-task") {
+        return run_task(db, llm).await;
+    }
+
+    let state = Arc::new(AppState { db, llm });
 
     let app = Router::new()
         .route("/projects", post(create_project).get(list_projects))
@@ -76,43 +93,68 @@ async fn main() -> anyhow::Result<()> {
         .route("/projects/{id}/phases/{phase}", get(get_phase))
         .route("/projects/{id}/phases/{phase}/feedback", post(phase_feedback))
         .route("/projects/{id}/phases/{phase}/approve", post(approve_phase))
+        .route("/projects/{id}/adoptions", get(list_adoptions).post(set_adoptions))
         .route("/projects/{id}/cost", get(project_cost))
+        .route("/projects/{id}/runs", get(list_runs))
         .route("/chunks/{chunk_id}", get(get_chunk))
+        .layer(axum::middleware::from_fn(require_token))
+        .route("/health", get(|| async { "ok" }))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:1421").await?;
-    println!("naksha step-1 on http://127.0.0.1:1421");
+    // 0.0.0.0 and $PORT because Cloud Run routes to the container's port and health-checks
+    // it from outside; 127.0.0.1 would be unreachable. PORT defaults to the old local port
+    // so `cargo run` behaves exactly as it always has.
+    let port = std::env::var("PORT").unwrap_or_else(|_| "1421".into());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+    println!("naksha on http://0.0.0.0:{port}");
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-/// Idempotent column backfill for DBs created before a column existed.
-/// SQLite can't ADD COLUMN conditionally, so check PRAGMA first.
-async fn migrate(db: &sqlx::SqlitePool) -> anyhow::Result<()> {
-    let existing: Vec<String> = sqlx::query("PRAGMA table_info(research_briefs)")
-        .fetch_all(db)
-        .await?
-        .iter()
-        .map(|r| r.get::<String, _>("name"))
-        .collect();
+/// Shared-secret gate for weekend 1, before Supabase Auth exists.
+///
+/// The Cloudflare Worker holds NAKSHA_TOKEN and injects it; the browser never sees it, and
+/// Cloudflare Access separately gates who can reach the Worker at all. Unset — i.e. on a
+/// laptop — the gate is open, so local development is unchanged. `/health` sits outside the
+/// layer because Cloud Run's probe cannot present a token.
+///
+/// This whole function is deleted, not migrated, when real auth lands.
+async fn require_token(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let Ok(expected) = std::env::var("NAKSHA_TOKEN") else {
+        return next.run(req).await;
+    };
+    let presented = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
 
-    for (name, decl) in [
-        ("revision", "INTEGER NOT NULL DEFAULT 1"),
-        ("feedback", "TEXT"),
-        ("dismissed", "TEXT"),
-        ("locked_at", "TEXT"),
-    ] {
-        if !existing.iter().any(|c| c == name) {
-            sqlx::query(&format!("ALTER TABLE research_briefs ADD COLUMN {name} {decl}"))
-                .execute(db)
-                .await?;
-            println!("migrated: research_briefs.{name} added");
-        }
+    // Constant-time compare: the token is a long-lived static secret, so leaking its prefix
+    // through response timing is worth the two lines to avoid.
+    let (a, b) = (presented.as_bytes(), expected.as_bytes());
+    let equal = a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
+    if equal {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "missing or invalid token" }))).into_response()
     }
+}
 
-    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_research_briefs_rev ON research_briefs(project_id, revision)")
-        .execute(db)
-        .await?;
+/// The Cloud Run job. Its whole input is three env vars set as execution overrides.
+///
+/// Exiting non-zero on failure is the point: Cloud Run marks the execution failed, and the
+/// message is already stored on the run row for the UI. Missing or unrecognised env means
+/// stop loudly — a job that silently does nothing and succeeds is worse than one that dies.
+async fn run_task(db: sqlx::PgPool, llm: llm::DeepSeek) -> anyhow::Result<()> {
+    let task = std::env::var("NAKSHA_TASK").context("NAKSHA_TASK not set")?;
+    let project_id = std::env::var("NAKSHA_PROJECT").context("NAKSHA_PROJECT not set")?;
+    let run_id = std::env::var("NAKSHA_RUN").context("NAKSHA_RUN not set")?;
+
+    println!("run-task: {task} project={project_id} run={run_id}");
+    let parsed = runs::Task::decode(&task)?;
+    runs::execute(&db, &llm, &run_id, &project_id, parsed).await?;
+    println!("run-task: {task} finished");
     Ok(())
 }
 
@@ -126,7 +168,7 @@ async fn create_project(State(state): State<Arc<AppState>>, Json(input): Json<Fo
 
     let project_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
-    sqlx::query("INSERT INTO projects (id, created_at, form) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO projects (id, created_at, form) VALUES ($1, $2, $3)")
         .bind(&project_id)
         .bind(&now)
         .bind(input.form.to_string())
@@ -149,7 +191,7 @@ async fn add_feedback(
     Json(input): Json<FeedbackInput>,
 ) -> Result<Json<Value>> {
     let form: Value = {
-        let row = sqlx::query("SELECT form FROM projects WHERE id = ?")
+        let row = sqlx::query("SELECT form FROM projects WHERE id = $1")
             .bind(&id)
             .fetch_optional(&state.db)
             .await?
@@ -186,7 +228,7 @@ async fn approve(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> 
 }
 
 async fn get_project(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    let row = sqlx::query("SELECT created_at, form FROM projects WHERE id = ?")
+    let row = sqlx::query("SELECT created_at, form FROM projects WHERE id = $1")
         .bind(&id)
         .fetch_optional(&state.db)
         .await?
@@ -194,7 +236,7 @@ async fn get_project(State(state): State<Arc<AppState>>, Path(id): Path<String>)
     let form: Value = serde_json::from_str(&row.get::<String, _>("form"))?;
     let created_at: String = row.get("created_at");
 
-    let rows = sqlx::query("SELECT revision, plan, feedback, created_at, locked_at FROM plans WHERE project_id = ? ORDER BY revision")
+    let rows = sqlx::query("SELECT revision, plan, feedback, created_at, locked_at FROM plans WHERE project_id = $1 ORDER BY revision")
         .bind(&id)
         .fetch_all(&state.db)
         .await?;
@@ -210,8 +252,8 @@ async fn get_project(State(state): State<Arc<AppState>>, Path(id): Path<String>)
     }
 
     let totals = sqlx::query(
-        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, COALESCE(SUM(cost_usd),0.0) AS cost
-         FROM llm_calls WHERE project_id = ?",
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0)::BIGINT AS tokens, COALESCE(SUM(cost_usd),0.0) AS cost
+         FROM llm_calls WHERE project_id = $1",
     )
     .bind(&id)
     .fetch_one(&state.db)
@@ -232,19 +274,30 @@ async fn project_cost(State(state): State<Arc<AppState>>, Path(id): Path<String>
     Ok(Json(cost::measured(&state.db, &id).await?))
 }
 
-async fn collect_pages(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    research::ensure_unlocked(&state.db, &id, "collecting more pages").await?;
-    let summary = collector::run_collection(&state.db, &state.llm, &id).await?;
-    Ok(Json(json!({
-        "run_id": summary.run_id,
-        "queries": summary.queries,
-        "stats": summary.stats,
-    })))
+/* --- pipeline starters -------------------------------------------------------- *
+ * These five used to do the work inside the request. They now write a `runs` row,
+ * launch a job, and return 202 with a run id to poll. See runs.rs.
+ * ------------------------------------------------------------------------------ */
+
+async fn collect_pages(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Accepted> {
+    start(&state, &id, runs::Task::Collect).await
+}
+
+/// 202, not 200: the work has been accepted, not done.
+type Accepted = (StatusCode, Json<Value>);
+
+async fn start(state: &Arc<AppState>, project_id: &str, task: runs::Task) -> Result<Accepted> {
+    let v = runs::enqueue(&state.db, project_id, task).await?;
+    Ok((StatusCode::ACCEPTED, Json(v)))
+}
+
+async fn list_runs(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(runs::list(&state.db, &id).await?))
 }
 
 async fn list_pages(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
     let rows = sqlx::query(
-        "SELECT id, url, title, query, word_count, fetched_at FROM pages WHERE project_id = ? ORDER BY fetched_at",
+        "SELECT id, url, title, query, word_count, fetched_at FROM pages WHERE project_id = $1 ORDER BY fetched_at",
     )
     .bind(&id)
     .fetch_all(&state.db)
@@ -297,7 +350,7 @@ async fn list_projects(State(state): State<Arc<AppState>>) -> Result<Json<Value>
 
 async fn get_page(State(state): State<Arc<AppState>>, Path(page_id): Path<String>) -> Result<Json<Value>> {
     let row = sqlx::query(
-        "SELECT id, project_id, url, title, query, content, word_count, fetched_at FROM pages WHERE id = ?",
+        "SELECT id, project_id, url, title, query, content, word_count, fetched_at FROM pages WHERE id = $1",
     )
     .bind(&page_id)
     .fetch_optional(&state.db)
@@ -315,20 +368,25 @@ async fn get_page(State(state): State<Arc<AppState>>, Path(page_id): Path<String
     })))
 }
 
-async fn vectorize(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    let stats = research::run_vectorize(&state.db, &id).await?;
-    Ok(Json(stats))
+async fn vectorize(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Accepted> {
+    start(&state, &id, runs::Task::Vectorize).await
 }
 
-async fn run_research(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    let out = research::run_research(&state.db, &state.llm, &id).await?;
-    Ok(Json(out))
+async fn run_research(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Accepted> {
+    start(&state, &id, runs::Task::Research).await
 }
 
 #[derive(Deserialize)]
 struct SectionsReq {
     #[serde(default)]
     keys: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct AdoptReq {
+    /// The full set to keep, matched against what MVP Scope proposed.
+    #[serde(default)]
+    texts: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -353,8 +411,8 @@ async fn research_feedback(
 async fn approve_research(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
     let now = Utc::now().to_rfc3339();
     let result = sqlx::query(
-        "UPDATE research_briefs SET locked_at = ? WHERE project_id = ? AND locked_at IS NULL
-         AND revision = (SELECT MAX(revision) FROM research_briefs WHERE project_id = ?)",
+        "UPDATE research_briefs SET locked_at = $1 WHERE project_id = $2 AND locked_at IS NULL
+         AND revision = (SELECT MAX(revision) FROM research_briefs WHERE project_id = $3)",
     )
     .bind(&now)
     .bind(&id)
@@ -370,15 +428,15 @@ async fn approve_research(State(state): State<Arc<AppState>>, Path(id): Path<Str
 /// Stored research state: chunk stats + Q&A answers + latest brief. Everything the frontend renders.
 async fn get_research(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
     let chunk_stats = sqlx::query(
-        "SELECT COUNT(*) AS chunks, COUNT(DISTINCT page_id) AS pages, CAST(COALESCE(AVG(word_count),0) AS REAL) AS avg_words
-         FROM chunks WHERE project_id = ?",
+        "SELECT COUNT(*) AS chunks, COUNT(DISTINCT page_id) AS pages, CAST(COALESCE(AVG(word_count),0) AS DOUBLE PRECISION) AS avg_words
+         FROM chunks WHERE project_id = $1",
     )
     .bind(&id)
     .fetch_one(&state.db)
     .await?;
 
     let answer_rows = sqlx::query(
-        "SELECT seq, question, category, answer, created_at FROM research_answers WHERE project_id = ? ORDER BY seq",
+        "SELECT seq, question, category, answer, created_at FROM research_answers WHERE project_id = $1 ORDER BY seq",
     )
     .bind(&id)
     .fetch_all(&state.db)
@@ -396,7 +454,7 @@ async fn get_research(State(state): State<Arc<AppState>>, Path(id): Path<String>
 
     let brief_rows = sqlx::query(
         "SELECT revision, brief, feedback, dismissed, created_at, locked_at
-         FROM research_briefs WHERE project_id = ? ORDER BY revision",
+         FROM research_briefs WHERE project_id = $1 ORDER BY revision",
     )
     .bind(&id)
     .fetch_all(&state.db)
@@ -432,26 +490,41 @@ async fn get_sections(State(state): State<Arc<AppState>>, Path(id): Path<String>
     Ok(Json(sections::get_sections(&state.db, &id).await?))
 }
 
+async fn list_adoptions(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(adoptions::list(&state.db, &id).await?))
+}
+
+/// Accept a set of the MVP Scope's recommendations. The body names the whole set,
+/// so dropping one is a POST without it rather than a delete.
+async fn set_adoptions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<AdoptReq>,
+) -> Result<Json<Value>> {
+    Ok(Json(adoptions::set(&state.db, &id, &body.texts).await?))
+}
+
 /// Write a group of sections. Body may name keys; with none given it writes every
 /// section that exists in code, in seq order.
 async fn run_sections(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     body: Option<Json<SectionsReq>>,
-) -> Result<Json<Value>> {
-    let keys: Vec<String> = match body {
+) -> Result<Accepted> {
+    // An empty key list means "all of them", resolved job-side so the stored task string
+    // stays short and the section list keeps one definition.
+    let keys = match body {
         Some(Json(SectionsReq { keys: Some(k) })) if !k.is_empty() => k,
-        _ => llm::SECTIONS.iter().map(|s| s.key.to_string()).collect(),
+        _ => vec![],
     };
-    let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-    Ok(Json(sections::run_group(&state.db, &state.llm, &id, &refs).await?))
+    start(&state, &id, runs::Task::Sections(keys)).await
 }
 
 async fn run_one_section(
     State(state): State<Arc<AppState>>,
     Path((id, key)): Path<(String, String)>,
-) -> Result<Json<Value>> {
-    Ok(Json(sections::run_section(&state.db, &state.llm, &id, &key).await?))
+) -> Result<Accepted> {
+    start(&state, &id, runs::Task::Section(key)).await
 }
 
 async fn get_phase(
@@ -494,7 +567,7 @@ async fn list_phases() -> Json<Value> {
 async fn get_chunk(State(state): State<Arc<AppState>>, Path(chunk_id): Path<String>) -> Result<Json<Value>> {
     let row = sqlx::query(
         "SELECT c.id, c.page_id, c.seq, c.content, c.word_count, p.url, p.title
-         FROM chunks c JOIN pages p ON p.id = c.page_id WHERE c.id = ?",
+         FROM chunks c JOIN pages p ON p.id = c.page_id WHERE c.id = $1",
     )
     .bind(&chunk_id)
     .fetch_optional(&state.db)
@@ -521,10 +594,10 @@ fn usage_json(u: &llm::Usage) -> Value {
     })
 }
 
-async fn record_call(db: &sqlx::SqlitePool, project_id: &str, purpose: &str, u: &llm::Usage) -> anyhow::Result<()> {
+async fn record_call(db: &sqlx::PgPool, project_id: &str, purpose: &str, u: &llm::Usage) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO llm_calls (id, project_id, purpose, model, prompt_tokens, completion_tokens, total_tokens, cache_hit_tokens, cost_usd, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(project_id)

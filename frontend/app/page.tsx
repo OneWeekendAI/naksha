@@ -59,7 +59,30 @@ const BUDGET: Option[] = [
   { value: "not sure", label: "still working that out" },
 ];
 
-type Picks = { stage: string | null; type: string | null; time: string | null; skill: string | null; budget: string | null };
+/* Where the first users are. Deliberately a fixed list and not free text: this
+   answer decides the blueprint's currency, its regulatory reading and which
+   communities the research goes looking in, and a typed answer would sooner or
+   later be a segment ("young professionals") rather than a place — which is
+   exactly the thing it cannot be. "somewhere else" is an honest escape that
+   leaves the question open rather than answering it wrongly. */
+const MARKET: Option[] = [
+  { value: "India", label: "India" },
+  { value: "the US", label: "the US" },
+  { value: "the UK", label: "the UK" },
+  { value: "Europe", label: "Europe" },
+  { value: "Southeast Asia", label: "Southeast Asia" },
+  { value: "global from day one", label: "everywhere at once" },
+  { value: "not sure", label: "somewhere else" },
+];
+
+type Picks = {
+  stage: string | null;
+  type: string | null;
+  time: string | null;
+  skill: string | null;
+  budget: string | null;
+  market: string | null;
+};
 
 export default function Brief() {
   const router = useRouter();
@@ -67,7 +90,14 @@ export default function Brief() {
   const [what, setWhat] = useState("");
   const [who, setWho] = useState("");
   const [decided, setDecided] = useState("");
-  const [picks, setPicks] = useState<Picks>({ stage: null, type: null, time: null, skill: null, budget: null });
+  const [picks, setPicks] = useState<Picks>({
+    stage: null,
+    type: null,
+    time: null,
+    skill: null,
+    budget: null,
+    market: null,
+  });
 
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
@@ -99,11 +129,23 @@ export default function Brief() {
 
   const set = (k: keyof Picks) => (v: string) => setPicks((p) => ({ ...p, [k]: v }));
 
-  const filled = useMemo(
-    () =>
-      [what.trim(), who.trim(), picks.stage, picks.type, picks.time, picks.skill, picks.budget].filter(Boolean).length,
+  /** The blanks in the sentence, in reading order. The tick strip counts these
+   *  rather than a literal, so adding a blank to the paragraph cannot leave a
+   *  stale total behind it. */
+  const blanks = useMemo(
+    () => [
+      what.trim(),
+      who.trim(),
+      picks.market,
+      picks.stage,
+      picks.type,
+      picks.time,
+      picks.skill,
+      picks.budget,
+    ],
     [what, who, picks],
   );
+  const filled = blanks.filter(Boolean).length;
   const ready = what.trim().length > 0 && who.trim().length > 0;
 
   async function submit(e: React.FormEvent) {
@@ -122,6 +164,7 @@ export default function Brief() {
         time: picks.time ?? "not sure",
         skill: picks.skill ?? "not sure",
         budget: picks.budget ?? "not sure",
+        market: picks.market ?? "not sure",
         decided: decided.trim(),
       });
       setStatus("drawing the naksha…");
@@ -183,6 +226,14 @@ export default function Brief() {
                 onChange={setWho}
                 ariaLabel="who is it for"
                 placeholder="who is it for?"
+              />
+              , starting in{" "}
+              <Slot
+                value={picks.market}
+                options={MARKET}
+                onChange={set("market")}
+                ariaLabel="where the first users are"
+                placeholder="where?"
               />
               .
             </p>
@@ -251,12 +302,14 @@ export default function Brief() {
           <footer className="mt-11 flex flex-wrap items-center justify-between gap-6 border-t border-[var(--rule-soft)] pt-7">
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-1.5" aria-hidden>
-                {Array.from({ length: 7 }, (_, i) => (
+                {blanks.map((_, i) => (
                   <span key={i} className="tick" data-on={i < filled} />
                 ))}
               </div>
               <span className="stamp">
-                {filled === 7 ? "brief complete" : `${filled} of 7 blanks filled`}
+                {filled === blanks.length
+                  ? "brief complete"
+                  : `${filled} of ${blanks.length} blanks filled`}
               </span>
             </div>
 

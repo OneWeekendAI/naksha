@@ -9,7 +9,10 @@ fn get_model() -> Result<&'static Mutex<TextEmbedding>> {
     if let Some(m) = MODEL.get() {
         return Ok(m);
     }
-    let cache = concat!(env!("CARGO_MANIFEST_DIR"), "/data/fastembed_cache");
+    // Baked into the image at build time in the container (NAKSHA_MODEL_CACHE), so a cold
+    // job execution never pays the ~34MB download before its first embedding.
+    let cache = std::env::var("NAKSHA_MODEL_CACHE")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/data/fastembed_cache").to_string());
     let model = TextEmbedding::try_new(
         InitOptions::new(EmbeddingModel::BGESmallENV15)
             .with_cache_dir(cache.into())
