@@ -146,6 +146,114 @@ pub async fn lexical(
         .collect())
 }
 
+/// Reciprocal rank fusion constant. 60 is the standard value from the original RRF
+/// paper; it flattens the head just enough that rank 1 does not dominate rank 2.
+const RRF_K: f64 = 60.0;
+
+/// Semantic half: the corpus only.
+///
+/// Reuses the retrieval path research.rs already uses — embed the query, brute-force
+/// cosine over the project's chunks. At a few hundred chunks this is trivially fast
+/// and needs no vector index.
+pub async fn semantic(
+    db: &sqlx::PgPool,
+    project_id: &str,
+    query: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<Hit>> {
+    let rows = sqlx::query(
+        "SELECT c.id, c.page_id, c.content, c.embedding, p.url
+         FROM chunks c JOIN pages p ON p.id = c.page_id
+         WHERE c.project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await?;
+
+    if rows.is_empty() {
+        // Not an error: a project whose corpus is not vectorised yet still has a
+        // searchable blueprint, and failing here would take the lexical half down
+        // with it.
+        return Ok(Vec::new());
+    }
+
+    let q = crate::embedder::embed(vec![query.to_string()])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("embedding the query returned nothing"))?;
+
+    let mut scored: Vec<(usize, f32)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let e = crate::embedder::from_blob(&r.get::<Vec<u8>, _>("embedding"));
+            (i, crate::embedder::cosine(&q, &e))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // One hit per page. A long page chunks into ~20 near-identical scores and would
+    // otherwise fill the whole result list — the same diversity problem research.rs
+    // solved with MAX_PER_PAGE, except a spotlight result list is shorter, so the
+    // cap here is one.
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let mut hits = Vec::new();
+    for (i, _) in scored {
+        let page_id: String = rows[i].get("page_id");
+        if !seen.insert(page_id.clone()) {
+            continue;
+        }
+        hits.push(Hit {
+            locator: format!("page:{page_id}"),
+            kind: "page",
+            snippet: snippet_from(&rows[i].get::<String, _>("content"), query, 40),
+            rank: hits.len() + 1,
+        });
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+/// Reciprocal rank fusion.
+///
+/// Combines by rank position, never by raw score. A ts_rank of 0.6 and a cosine
+/// similarity of 0.6 are unrelated quantities; normalising them into one number is a
+/// fiction that silently mis-orders results. RRF never asserts they are comparable.
+///
+/// Ties break on locator so the output is deterministic — otherwise the tests flake
+/// and an agent gets a different answer to the same question.
+pub fn fuse(lists: Vec<Vec<Hit>>, limit: usize) -> Vec<(Hit, f64)> {
+    let mut acc: std::collections::HashMap<String, (Hit, f64)> = Default::default();
+    for list in lists {
+        for h in list {
+            let contribution = 1.0 / (RRF_K + h.rank as f64);
+            acc.entry(h.locator.clone())
+                .and_modify(|e| e.1 += contribution)
+                .or_insert((h, contribution));
+        }
+    }
+    let mut out: Vec<(Hit, f64)> = acc.into_values().collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.locator.cmp(&b.0.locator)));
+    out.truncate(limit);
+    out
+}
+
+/// Both halves, fused. Each half is asked for `limit` so a strong list can supply
+/// most of the final result rather than being truncated to half of it up front.
+pub async fn search(
+    db: &sqlx::PgPool,
+    project_id: &str,
+    query: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<(Hit, f64)>> {
+    let lex = lexical(db, project_id, query, limit).await?;
+    let sem = semantic(db, project_id, query, limit).await?;
+    Ok(fuse(vec![lex, sem], limit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +279,52 @@ mod tests {
     fn snippet_matching_ignores_case() {
         let s = snippet_from("the Razorpay webhook is idempotent", "razorpay", 10);
         assert!(s.contains("Razorpay"));
+    }
+
+    fn hit(locator: &str, kind: &'static str, rank: usize) -> Hit {
+        Hit { locator: locator.into(), kind, snippet: "s".into(), rank }
+    }
+
+    #[test]
+    fn fusion_interleaves_the_two_lists_by_position() {
+        let lex = vec![hit("section:pricing", "section", 1), hit("section:risks", "section", 2)];
+        let sem = vec![hit("page:a", "page", 1), hit("page:b", "page", 2)];
+        let fused = fuse(vec![lex, sem], 10);
+        assert_eq!(fused.len(), 4);
+        // Rank-1 from each list ties and must both outrank either rank-2.
+        let top: Vec<&str> = fused[..2].iter().map(|(h, _)| h.locator.as_str()).collect();
+        assert!(top.contains(&"section:pricing"), "lexical rank 1 in the top two: {top:?}");
+        assert!(top.contains(&"page:a"), "semantic rank 1 in the top two: {top:?}");
+    }
+
+    #[test]
+    fn fusion_never_compares_raw_scores() {
+        // A list of one at rank 1 must beat a list whose rank 1 is also 1 only by
+        // tie-break, never by magnitude — proven by both getting the same fused score.
+        let a = fuse(vec![vec![hit("x", "section", 1)]], 10);
+        let b = fuse(vec![vec![hit("y", "page", 1)]], 10);
+        assert_eq!(a[0].1, b[0].1, "equal ranks produce equal fused scores");
+    }
+
+    #[test]
+    fn fusion_respects_the_limit_and_is_ordered() {
+        let lex = (1..=8).map(|i| hit(&format!("section:s{i}"), "section", i)).collect();
+        let sem = (1..=8).map(|i| hit(&format!("page:p{i}"), "page", i)).collect();
+        let fused = fuse(vec![lex, sem], 5);
+        assert_eq!(fused.len(), 5, "limit is applied after fusion, not before");
+        for w in fused.windows(2) {
+            assert!(w[0].1 >= w[1].1, "fused list is ordered by score descending");
+        }
+    }
+
+    #[test]
+    fn fusion_is_deterministic_across_runs() {
+        let build = || vec![
+            vec![hit("section:a", "section", 1), hit("section:b", "section", 2)],
+            vec![hit("page:a", "page", 1), hit("page:b", "page", 2)],
+        ];
+        let one: Vec<String> = fuse(build(), 10).into_iter().map(|(h, _)| h.locator).collect();
+        let two: Vec<String> = fuse(build(), 10).into_iter().map(|(h, _)| h.locator).collect();
+        assert_eq!(one, two, "ties must break deterministically or tests flake");
     }
 }

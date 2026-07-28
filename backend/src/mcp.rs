@@ -323,9 +323,15 @@ async fn spotlight_tool(
     owner: Option<&str>,
 ) -> anyhow::Result<Value> {
     ensure_visible(db, project_id, owner).await?;
-    let hits = spotlight::lexical(db, project_id, query, limit).await?;
-    let out: Vec<Value> = hits.iter().map(|h| h.to_json(1.0 / (60.0 + h.rank as f64))).collect();
-    Ok(json!({ "project_id": project_id, "query": query, "hits": out, "count": out.len() }))
+    let hits = spotlight::search(db, project_id, query, limit).await?;
+    let out: Vec<Value> = hits.iter().map(|(h, score)| h.to_json(*score)).collect();
+    Ok(json!({
+        "project_id": project_id,
+        "query": query,
+        "hits": out,
+        "count": out.len(),
+        "note": "Locators are pointers. Follow them with get_section, get_research or get_page."
+    }))
 }
 
 /// Block order for the pasted form of the build prompt.
