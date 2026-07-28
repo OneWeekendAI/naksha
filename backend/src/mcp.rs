@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use std::sync::Arc;
 
+mod spotlight;
+
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Names with a dispatch arm. Kept beside `dispatch` so adding a tool means editing
@@ -27,7 +29,7 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// only one of them is edited.
 const DISPATCHABLE: &[&str] = &[
     "list_projects", "get_project", "get_blueprint", "get_section",
-    "get_build_prompt", "get_research", "get_page",
+    "get_build_prompt", "get_research", "get_page", "spotlight",
 ];
 
 /// Injected by the hosted-only agent-key middleware. Absent in the public build,
@@ -140,6 +142,17 @@ async fn dispatch(
                 &state.db,
                 &arg_str(args, "project_id")?,
                 &arg_str(args, "page_id")?,
+                owner,
+            )
+            .await
+        }
+        "spotlight" => {
+            let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(10).clamp(1, 30) as usize;
+            spotlight_tool(
+                &state.db,
+                &arg_str(args, "project_id")?,
+                &arg_str(args, "query")?,
+                limit,
                 owner,
             )
             .await
@@ -280,7 +293,39 @@ bottom of the citation trail — the actual source a claim was drawn from. Can b
             },
             "required": ["project_id", "page_id"]
         }
+    }),
+    json!({
+        "name": "spotlight",
+        "description": "Search everything about a project at once — every blueprint section, \
+every research answer, the founder's locked plan, and the full source corpus — and get back short \
+snippets with a locator for each. USE THIS FIRST when looking for a specific fact rather than reading \
+a whole section: it is far cheaper than get_blueprint. Locators ('section:pricing', 'answer:7', \
+'page:abc', 'plan') are pointers, not answers — follow them with get_section, get_research or \
+get_page to read the full text. Also finds the honest gaps: ask what the research could not \
+establish and it will surface them.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": { "type": "string" },
+                "query": { "type": "string", "description": "Natural language or keywords." },
+                "limit": { "type": "integer", "description": "Max hits, 1-30, default 10." }
+            },
+            "required": ["project_id", "query"]
+        }
     })]
+}
+
+async fn spotlight_tool(
+    db: &sqlx::PgPool,
+    project_id: &str,
+    query: &str,
+    limit: usize,
+    owner: Option<&str>,
+) -> anyhow::Result<Value> {
+    ensure_visible(db, project_id, owner).await?;
+    let hits = spotlight::lexical(db, project_id, query, limit).await?;
+    let out: Vec<Value> = hits.iter().map(|h| h.to_json(1.0 / (60.0 + h.rank as f64))).collect();
+    Ok(json!({ "project_id": project_id, "query": query, "hits": out, "count": out.len() }))
 }
 
 /// Block order for the pasted form of the build prompt.
