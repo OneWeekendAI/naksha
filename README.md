@@ -50,6 +50,18 @@ Open <http://localhost:3000> and write your idea.
 A full blueprint costs about **$0.07** in model calls — the app meters every call and shows you
 the real figure.
 
+## MCP server
+
+Naksha exposes its blueprints to coding agents over MCP, so an agent can read a
+plan, pull one section, and follow a claim back to the source it came from.
+
+    claude mcp add naksha --transport http http://localhost:1421/mcp
+
+Eight read-only tools: `spotlight`, `list_projects`, `get_project`,
+`get_blueprint`, `get_section`, `get_build_prompt`, `get_research`, `get_page`.
+
+Start with `spotlight` to find a fact, or `get_build_prompt` to start building.
+
 ## Tech stack
 
 - **Backend** — Rust (axum, sqlx, reqwest), one binary, Postgres

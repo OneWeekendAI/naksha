@@ -825,6 +825,31 @@ mod tests {
         assert!(!text.to_lowercase().contains("do not build"), "absent blocks emit no heading");
     }
 
+    /// Descriptions are the only instructions the agent receives, so they are
+    /// checked like code. Each must be substantial and each project-scoped tool must
+    /// require project_id — the one convention the whole surface holds to.
+    #[test]
+    fn descriptions_are_substantial_and_arguments_are_consistent() {
+        for t in tool_definitions() {
+            let name = t["name"].as_str().unwrap();
+            let desc = t["description"].as_str().unwrap();
+            assert!(desc.len() > 80, "{name}: description is too thin to guide an agent");
+            if name != "list_projects" {
+                let required = t["inputSchema"]["required"].as_array().unwrap();
+                assert!(
+                    required.iter().any(|r| r == "project_id"),
+                    "{name}: every project-scoped tool must require project_id"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_surface_is_exactly_eight_tools() {
+        assert_eq!(tool_definitions().len(), 8, "the spec fixes the surface at eight tools");
+        assert_eq!(DISPATCHABLE.len(), 8);
+    }
+
     #[test]
     fn arg_str_reports_the_missing_key_by_name() {
         let e = arg_str(&json!({}), "project_id").unwrap_err().to_string();
