@@ -25,7 +25,10 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Names with a dispatch arm. Kept beside `dispatch` so adding a tool means editing
 /// two adjacent things, and `every_advertised_tool_is_dispatchable` fails loudly if
 /// only one of them is edited.
-const DISPATCHABLE: &[&str] = &["list_projects", "get_project", "get_blueprint", "get_section"];
+const DISPATCHABLE: &[&str] = &[
+    "list_projects", "get_project", "get_blueprint", "get_section",
+    "get_build_prompt", "get_research", "get_page",
+];
 
 /// Injected by the hosted-only agent-key middleware. Absent in the public build,
 /// which is single-user and shows every project.
@@ -122,6 +125,21 @@ async fn dispatch(
                 &state.db,
                 &arg_str(args, "project_id")?,
                 &arg_str(args, "section")?,
+                owner,
+            )
+            .await
+        }
+        "get_build_prompt" => {
+            get_build_prompt(&state.db, &arg_str(args, "project_id")?, owner).await
+        }
+        "get_research" => {
+            get_research(&state.db, &arg_str(args, "project_id")?, owner).await
+        }
+        "get_page" => {
+            get_page(
+                &state.db,
+                &arg_str(args, "project_id")?,
+                &arg_str(args, "page_id")?,
                 owner,
             )
             .await
@@ -223,7 +241,218 @@ with get_research to see the evidence.",
             },
             "required": ["project_id", "section"]
         }
+    }),
+    json!({
+        "name": "get_build_prompt",
+        "description": "The build order for this project: the literal first thing to do, the \
+milestones (each ending in a runnable command and an observable result), the stack, the data model, \
+the file layout, the conventions, and what NOT to build. START HERE when you have been asked to build \
+a project. Returns both discrete blocks and a concatenated 'text'. Anything left unspecified: pick the \
+simplest thing that works, record it in DECISIONS.md, and keep going.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "project_id": { "type": "string" } },
+            "required": ["project_id"]
+        }
+    }),
+    json!({
+        "name": "get_research",
+        "description": "The evidence base behind the blueprint: the approved research brief plus \
+every question the pipeline asked, its answer, and per-claim citations resolved to real source URLs. \
+Use this to check WHY a blueprint section says what it says, or to see what the research honestly \
+could not establish. Follow a citation to its full source text with get_page.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "project_id": { "type": "string" } },
+            "required": ["project_id"]
+        }
+    }),
+    json!({
+        "name": "get_page",
+        "description": "Full extracted text of one page in the research corpus, by page_id (page \
+ids come from get_research citations or from spotlight locators like 'page:abc123'). This is the \
+bottom of the citation trail — the actual source a claim was drawn from. Can be long.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": { "type": "string" },
+                "page_id": { "type": "string" }
+            },
+            "required": ["project_id", "page_id"]
+        }
     })]
+}
+
+/// Block order for the pasted form of the build prompt.
+///
+/// `start` is an order and must be read first; `gaps` is the rule for everything the
+/// blueprint could not resolve and must be read last. The rest sit in the order an
+/// agent needs them. The model emits JSON keys in arbitrary order, so this is
+/// declared rather than inherited — the same reason section field order is declared.
+const BUILD_PROMPT_BLOCKS: &[(&str, &str)] = &[
+    ("start", "START HERE"),
+    ("context", "CONTEXT"),
+    ("stack", "STACK"),
+    ("data_model", "DATA MODEL"),
+    ("file_layout", "FILE LAYOUT"),
+    ("conventions", "CONVENTIONS"),
+    ("milestones", "MILESTONES"),
+    ("do_not_build", "DO NOT BUILD"),
+    ("assumptions_baked_in", "ASSUMPTIONS BAKED IN"),
+    ("gaps", "DECIDE FOR YOURSELF"),
+];
+
+fn concat_build_prompt(content: &Value) -> String {
+    let mut out = String::new();
+    for (key, heading) in BUILD_PROMPT_BLOCKS {
+        let Some(v) = content.get(*key) else { continue };
+        if v.is_null() {
+            continue;
+        }
+        out.push_str("## ");
+        out.push_str(heading);
+        out.push_str("\n\n");
+        match v {
+            // Strings pass through with their newlines intact. `start` is required to
+            // contain real line breaks and wrapping it would collapse them.
+            Value::String(s) => out.push_str(s),
+            other => out.push_str(&serde_json::to_string_pretty(other).unwrap_or_default()),
+        }
+        out.push_str("\n\n");
+    }
+    out.trim_end().to_string()
+}
+
+async fn get_build_prompt(db: &sqlx::PgPool, project_id: &str, owner: Option<&str>) -> anyhow::Result<Value> {
+    ensure_visible(db, project_id, owner).await?;
+    let row = sqlx::query(
+        "SELECT content FROM sections
+         WHERE project_id = $1 AND key = 'build_prompt' AND status = 'done'
+         ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "the build prompt has not been generated for '{project_id}' yet — it is the last \
+section and requires every phase before it to be approved. Call get_project to see where it is."
+        )
+    })?;
+
+    let content: Value = serde_json::from_str(&row.get::<String, _>("content"))?;
+    let text = concat_build_prompt(&content);
+    Ok(json!({ "project_id": project_id, "blocks": content, "text": text }))
+}
+
+async fn get_research(db: &sqlx::PgPool, project_id: &str, owner: Option<&str>) -> anyhow::Result<Value> {
+    ensure_visible(db, project_id, owner).await?;
+
+    let brief: Option<Value> = sqlx::query(
+        "SELECT brief FROM research_briefs
+         WHERE project_id = $1 AND locked_at IS NOT NULL
+         ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(db)
+    .await?
+    .map(|r| serde_json::from_str(&r.get::<String, _>("brief")))
+    .transpose()?;
+
+    let rows = sqlx::query(
+        "SELECT seq, question, category, answer FROM research_answers
+         WHERE project_id = $1 ORDER BY seq",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await?;
+
+    if brief.is_none() && rows.is_empty() {
+        anyhow::bail!("no research has been run for '{project_id}' yet");
+    }
+
+    // Citations are stored with a chunk_id, but the tool that reads a source is
+    // get_page. Without this the description's instruction — "follow a citation with
+    // get_page" — is an order the agent cannot carry out, so every citation gains the
+    // page it came from. One query for the whole project, not one per citation.
+    let chunk_to_page: std::collections::HashMap<String, String> =
+        sqlx::query("SELECT id, page_id FROM chunks WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_all(db)
+            .await?
+            .iter()
+            .map(|r| (r.get::<String, _>("id"), r.get::<String, _>("page_id")))
+            .collect();
+
+    let mut answers = Vec::new();
+    for r in &rows {
+        let mut a: Value = serde_json::from_str(&r.get::<String, _>("answer"))?;
+        if let Some(claims) = a.get_mut("claims").and_then(|c| c.as_array_mut()) {
+            for claim in claims.iter_mut() {
+                let Some(cites) = claim.get_mut("citations").and_then(|c| c.as_array_mut()) else {
+                    continue;
+                };
+                for c in cites.iter_mut() {
+                    let page = c
+                        .get("chunk_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| chunk_to_page.get(id))
+                        .cloned();
+                    if let (Some(page), Some(obj)) = (page, c.as_object_mut()) {
+                        obj.insert("page_id".into(), json!(page));
+                    }
+                }
+            }
+        }
+        // `retrieved` is the full candidate set, kept for auditing retrieval quality.
+        // An agent wants the cited evidence, not the shortlist that lost.
+        if let Some(obj) = a.as_object_mut() {
+            obj.remove("retrieved");
+        }
+        answers.push(json!({
+            "seq": r.get::<i64, _>("seq"),
+            "category": r.get::<String, _>("category"),
+            "question": r.get::<String, _>("question"),
+            "answer": a,
+        }));
+    }
+
+    Ok(json!({
+        "project_id": project_id,
+        "brief": brief,
+        "brief_approved": brief.is_some(),
+        "answers": answers,
+        "answer_count": answers.len(),
+    }))
+}
+
+async fn get_page(
+    db: &sqlx::PgPool,
+    project_id: &str,
+    page_id: &str,
+    owner: Option<&str>,
+) -> anyhow::Result<Value> {
+    ensure_visible(db, project_id, owner).await?;
+    // project_id in the WHERE is the tenancy check, not a convenience: without it a
+    // page id from one project would be readable through another the caller does own.
+    let row = sqlx::query(
+        "SELECT id, url, title, content, word_count, fetched_at
+         FROM pages WHERE id = $1 AND project_id = $2",
+    )
+    .bind(page_id)
+    .bind(project_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("no page '{page_id}' in this project's corpus"))?;
+
+    Ok(json!({
+        "page_id": row.get::<String, _>("id"),
+        "url": row.get::<String, _>("url"),
+        "title": row.get::<Option<String>, _>("title"),
+        "word_count": row.get::<i64, _>("word_count"),
+        "fetched_at": row.get::<String, _>("fetched_at"),
+        "content": row.get::<String, _>("content"),
+    }))
 }
 
 /// One row per section key at its highest revision. Sections are revisioned, so a
@@ -516,6 +745,33 @@ mod tests {
         let before = c.clone();
         strip_ui_kit_html(&mut c);
         assert_eq!(c["features"], before["features"], "non-ui_kit content is untouched");
+    }
+
+    #[test]
+    fn build_prompt_concatenates_blocks_in_reading_order() {
+        let c = json!({
+            "gaps": ["pick a logo"],
+            "start": "Create a new Tauri app.\nStop when it compiles.",
+            "stack": [{ "layer": "ui", "choice": "React" }],
+            "milestones": [{ "n": 1, "goal": "compiles", "verify": "cargo tauri dev" }]
+        });
+        let text = concat_build_prompt(&c);
+        let start = text.find("Create a new Tauri app").expect("start block present");
+        let stack = text.find("React").expect("stack block present");
+        let gaps = text.find("pick a logo").expect("gaps block present");
+        // start is an order and must come first; gaps is the fallback rule and comes last.
+        assert!(start < stack, "start must precede stack");
+        assert!(stack < gaps, "gaps must come last");
+        // The prompt requires real newlines in `start`; flattening them defeats the point.
+        assert!(text.contains("Stop when it compiles"), "newlines inside start survive");
+    }
+
+    #[test]
+    fn build_prompt_skips_blocks_the_section_did_not_emit() {
+        let c = json!({ "start": "Go." });
+        let text = concat_build_prompt(&c);
+        assert!(text.contains("Go."));
+        assert!(!text.to_lowercase().contains("do not build"), "absent blocks emit no heading");
     }
 
     #[test]
