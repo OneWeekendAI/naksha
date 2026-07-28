@@ -25,7 +25,7 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Names with a dispatch arm. Kept beside `dispatch` so adding a tool means editing
 /// two adjacent things, and `every_advertised_tool_is_dispatchable` fails loudly if
 /// only one of them is edited.
-const DISPATCHABLE: &[&str] = &["list_projects"];
+const DISPATCHABLE: &[&str] = &["list_projects", "get_project", "get_blueprint", "get_section"];
 
 /// Injected by the hosted-only agent-key middleware. Absent in the public build,
 /// which is single-user and shows every project.
@@ -109,9 +109,23 @@ async fn dispatch(
     name: &str,
     args: &Value,
 ) -> anyhow::Result<Value> {
-    let _ = args;
     match name {
         "list_projects" => list_projects(&state.db, owner).await,
+        "get_project" => {
+            get_project(&state.db, &arg_str(args, "project_id")?, owner).await
+        }
+        "get_blueprint" => {
+            get_blueprint(&state.db, &arg_str(args, "project_id")?, owner).await
+        }
+        "get_section" => {
+            get_section(
+                &state.db,
+                &arg_str(args, "project_id")?,
+                &arg_str(args, "section")?,
+                owner,
+            )
+            .await
+        }
         other => Err(anyhow::anyhow!(
             "unknown tool '{other}' — call tools/list to see what is available"
         )),
@@ -134,7 +148,6 @@ fn arg_str(args: &Value, key: &str) -> anyhow::Result<String> {
 ///
 /// Not-found and not-yours return the same message on purpose. A distinct "forbidden"
 /// would confirm the id is real.
-#[allow(dead_code)]
 async fn ensure_visible(
     db: &sqlx::PgPool,
     project_id: &str,
@@ -169,7 +182,213 @@ how far through the blueprint each one is, and how many sections are written. St
 do not already have a project_id. Returns no blueprint content — use get_project or get_build_prompt \
 for that.",
         "inputSchema": { "type": "object", "properties": {}, "required": [] }
+    }),
+    json!({
+        "name": "get_project",
+        "description": "The founder's locked MVP plan for a project: the one-liner, the features \
+they kept, the features they deliberately cut and why, their stated assumptions, their intake answers, \
+and which blueprint phases are approved. Call this first to understand what the project IS before \
+reading any blueprint section.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "project_id": { "type": "string" } },
+            "required": ["project_id"]
+        }
+    }),
+    json!({
+        "name": "get_blueprint",
+        "description": "Every written section of a blueprint in one payload. EXPENSIVE — this is \
+the whole document and can be tens of thousands of tokens. Prefer get_build_prompt to start building, \
+then get_section for the one section you need. UI Kit markup is omitted here; fetch it with \
+get_section(project_id, 'ui_kit').",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "project_id": { "type": "string" } },
+            "required": ["project_id"]
+        }
+    }),
+    json!({
+        "name": "get_section",
+        "description": "One blueprint section, verbatim. Section keys: problem_statement, persona, \
+decision_spine, market_research, competitors, pricing, mvp_scope, feature_breakdown, ui_kit, \
+tech_architecture, compliance, financial_model, launch_strategy, validation_plan, \
+name_positioning, risks, case_against, build_prompt. Claims carry a 'support' field \
+(corpus = cited from research, assumption = the founder's, measured = metered) — follow cited claims \
+with get_research to see the evidence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": { "type": "string" },
+                "section": { "type": "string" }
+            },
+            "required": ["project_id", "section"]
+        }
     })]
+}
+
+/// One row per section key at its highest revision. Sections are revisioned, so a
+/// naive SELECT returns superseded copies alongside current ones.
+async fn latest_sections(
+    db: &sqlx::PgPool,
+    project_id: &str,
+) -> anyhow::Result<Vec<(String, i64, Value)>> {
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (key) key, revision, content
+         FROM sections
+         WHERE project_id = $1 AND status = 'done'
+         ORDER BY key, revision DESC",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await?;
+
+    let mut out = Vec::new();
+    for r in &rows {
+        let key: String = r.get("key");
+        let content: Value = serde_json::from_str(&r.get::<String, _>("content"))?;
+        out.push((key, r.get::<i64, _>("revision"), content));
+    }
+    // Blueprint order, not alphabetical: seq is what the reader expects.
+    out.sort_by_key(|(k, _, _)| crate::llm::section_spec(k).map(|s| s.seq).unwrap_or(i64::MAX));
+    Ok(out)
+}
+
+/// Drop the UI Kit's markup, and say so.
+///
+/// It is the largest payload in the blueprint and there is a dedicated tool for it.
+/// The note is not politeness: stripping an input without saying it exists elsewhere
+/// makes the model conclude no design exists and invent one.
+fn strip_ui_kit_html(content: &mut Value) {
+    let Some(widgets) = content.get_mut("widgets").and_then(|w| w.as_array_mut()) else {
+        return;
+    };
+    for w in widgets.iter_mut() {
+        if let Some(vs) = w.get_mut("variants").and_then(|v| v.as_array_mut()) {
+            for v in vs.iter_mut() {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("html");
+                }
+            }
+        }
+    }
+    if let Some(obj) = content.as_object_mut() {
+        obj.insert(
+            "note".into(),
+            json!("Pasteable HTML+CSS for these widgets exists but is omitted here for size. \
+Fetch it with get_section(project_id, 'ui_kit')."),
+        );
+    }
+}
+
+async fn get_project(db: &sqlx::PgPool, project_id: &str, owner: Option<&str>) -> anyhow::Result<Value> {
+    ensure_visible(db, project_id, owner).await?;
+
+    let row = sqlx::query(
+        "SELECT p.form, pl.plan, pl.revision
+         FROM projects p
+         LEFT JOIN plans pl ON pl.project_id = p.id AND pl.locked_at IS NOT NULL
+         WHERE p.id = $1
+         ORDER BY pl.revision DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_one(db)
+    .await?;
+
+    let plan: Option<Value> = row
+        .get::<Option<String>, _>("plan")
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    let mut phases = Vec::new();
+    for p in crate::llm::PHASES {
+        phases.push(json!({
+            "phase": p.name,
+            "title": p.title,
+            "sections": p.keys,
+            "approved": p.gate.is_locked(db, project_id).await.unwrap_or(false),
+        }));
+    }
+
+    let written: Vec<String> = latest_sections(db, project_id).await?.into_iter().map(|(k, _, _)| k).collect();
+
+    Ok(json!({
+        "project_id": project_id,
+        "intake": serde_json::from_str::<Value>(&row.get::<String, _>("form")).unwrap_or_else(|_| json!({})),
+        "locked_plan": plan,
+        "plan_locked": plan_is_some(&row),
+        "phases": phases,
+        "sections_written": written,
+    }))
+}
+
+/// Small helper so the plan_locked flag and the plan payload cannot disagree.
+fn plan_is_some(row: &sqlx::postgres::PgRow) -> bool {
+    row.get::<Option<String>, _>("plan").is_some()
+}
+
+async fn get_blueprint(db: &sqlx::PgPool, project_id: &str, owner: Option<&str>) -> anyhow::Result<Value> {
+    ensure_visible(db, project_id, owner).await?;
+    let sections = latest_sections(db, project_id).await?;
+    if sections.is_empty() {
+        anyhow::bail!(
+            "no sections written yet for '{project_id}' — the blueprint pipeline has not run. \
+Call get_project to see how far along it is."
+        );
+    }
+
+    let out: Vec<Value> = sections
+        .into_iter()
+        .map(|(key, revision, mut content)| {
+            if key == "ui_kit" {
+                strip_ui_kit_html(&mut content);
+            }
+            let spec = crate::llm::section_spec(&key);
+            json!({
+                "section": key,
+                "title": spec.map(|s| s.title),
+                "seq": spec.map(|s| s.seq),
+                "revision": revision,
+                "content": content,
+            })
+        })
+        .collect();
+
+    Ok(json!({ "project_id": project_id, "sections": out, "count": out.len() }))
+}
+
+async fn get_section(
+    db: &sqlx::PgPool,
+    project_id: &str,
+    key: &str,
+    owner: Option<&str>,
+) -> anyhow::Result<Value> {
+    ensure_visible(db, project_id, owner).await?;
+
+    let spec = crate::llm::section_spec(key).ok_or_else(|| {
+        let known: Vec<&str> = crate::llm::SECTIONS.iter().map(|s| s.key).collect();
+        anyhow::anyhow!("unknown section '{key}'. Known sections: {}", known.join(", "))
+    })?;
+
+    let row = sqlx::query(
+        "SELECT revision, content FROM sections
+         WHERE project_id = $1 AND key = $2 AND status = 'done'
+         ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(key)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| {
+        anyhow::anyhow!("section '{key}' has not been written for this project yet")
+    })?;
+
+    Ok(json!({
+        "project_id": project_id,
+        "section": key,
+        "title": spec.title,
+        "seq": spec.seq,
+        "revision": row.get::<i64, _>("revision"),
+        "content": serde_json::from_str::<Value>(&row.get::<String, _>("content"))?,
+    }))
 }
 
 /// The shelf. The only tool that filters instead of guarding, because there is no id
@@ -267,6 +486,36 @@ mod tests {
         assert_eq!(out["id"], 7);
         assert_eq!(out["jsonrpc"], "2.0");
         assert!(out["result"]["tools"].is_array());
+    }
+
+    #[test]
+    fn ui_kit_html_is_stripped_but_its_absence_is_announced() {
+        let mut c = json!({
+            "widgets": [
+                { "name": "chat bubble", "variants": [
+                    { "state": "empty", "html": "<div class='nk-a'>…</div>" },
+                    { "state": "filled", "html": "<div class='nk-b'>…</div>" }
+                ]}
+            ]
+        });
+        strip_ui_kit_html(&mut c);
+        let variants = &c["widgets"][0]["variants"];
+        assert!(variants[0].get("html").is_none(), "markup must be dropped");
+        assert_eq!(variants[0]["state"], "empty", "sibling fields survive");
+        // A model that sees a hole reasons from the hole. Same lesson as the
+        // ui_kit projection in sections.rs.
+        assert!(
+            c["note"].as_str().unwrap_or("").contains("get_section"),
+            "the stripped payload must say where the markup actually is"
+        );
+    }
+
+    #[test]
+    fn stripping_is_a_no_op_on_other_sections() {
+        let mut c = json!({ "features": [{ "name": "import", "html_ish": "keep me" }] });
+        let before = c.clone();
+        strip_ui_kit_html(&mut c);
+        assert_eq!(c["features"], before["features"], "non-ui_kit content is untouched");
     }
 
     #[test]
