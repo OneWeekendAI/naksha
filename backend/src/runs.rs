@@ -208,14 +208,22 @@ async fn launch_cloud_run(job: &str, project_id: &str, run_id: &str, task: &str)
 }
 
 async fn metadata_token() -> Result<String> {
-    let v: Value = reqwest::Client::new()
-        .get("http://metadata.google.internal/computeMetadata/v1/instance/service-account/token")
+    let resp = reqwest::Client::new()
+        // `service-accounts` is plural, and `default` is required: the singular form and
+        // the bare `/token` both return a 404 whose body is a plain "404 page not found",
+        // which decodes as neither JSON nor an obvious routing mistake.
+        .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
         .header("Metadata-Flavor", "Google")
         .send()
         .await
-        .context("metadata server unreachable — is this running on Cloud Run?")?
-        .json()
-        .await?;
+        .context("metadata server unreachable — is this running on Cloud Run?")?;
+    let status = resp.status();
+    let text = resp.text().await.context("reading metadata server response body")?;
+    if !status.is_success() {
+        anyhow::bail!("metadata server returned {status}: {text}");
+    }
+    let v: Value = serde_json::from_str(&text)
+        .with_context(|| format!("metadata server response was not JSON (status {status}): {text}"))?;
     Ok(v.get("access_token").and_then(|t| t.as_str()).context("no access_token in metadata response")?.to_string())
 }
 

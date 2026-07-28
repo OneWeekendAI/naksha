@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 
-const BACKEND = process.env.NAKSHA_BACKEND ?? "http://127.0.0.1:1421";
+const BACKEND = process.env.NAKSHA_BACKEND;
 
 const nextConfig: NextConfig = {
   async rewrites() {

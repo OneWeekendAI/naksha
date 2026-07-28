@@ -59,14 +59,28 @@ else
   gcloud run jobs create "$JOB" "${JOB_ARGS[@]}"
 fi
 
+# NOT roles/run.invoker. That grants run.jobs.run, which starts a job with its baked-in
+# env — but launch_cloud_run passes NAKSHA_TASK/PROJECT/RUN as containerOverrides, and
+# overrides are gated behind the separate run.jobs.runWithOverrides permission. invoker
+# fails that with a 403 only at launch time, never at deploy time.
+# jobsExecutorWithOverrides is the minimal role holding both; run.developer also works
+# and additionally lets this SA delete and rewrite the job, which it has no business doing.
 gcloud run jobs add-iam-policy-binding "$JOB" \
   --region "$REGION" --project "$PROJECT" \
-  --member "serviceAccount:$SA_EMAIL" --role roles/run.invoker >/dev/null
+  --member "serviceAccount:$SA_EMAIL" --role roles/run.jobsExecutorWithOverrides >/dev/null
 
 # --- service -------------------------------------------------------------------------
 # NAKSHA_JOB is what switches runs.rs from spawning a local child process to calling the
 # Cloud Run Admin API. Its absence is what makes local development work unchanged.
+# --env-vars-file is mutually exclusive with every other env-var flag (including
+# --update-env-vars), so NAKSHA_JOB has to be merged into the file gcloud reads, not
+# passed alongside it.
 JOB_PATH="projects/$PROJECT/locations/$REGION/jobs/$JOB"
+
+SERVICE_ENV_FILE="$(mktemp)"
+trap 'rm -f "$SERVICE_ENV_FILE"' EXIT
+cat env.yaml > "$SERVICE_ENV_FILE"
+printf '\nNAKSHA_JOB: "%s"\n' "$JOB_PATH" >> "$SERVICE_ENV_FILE"
 
 gcloud run deploy "$SERVICE" \
   --image "$IMAGE" \
@@ -74,8 +88,7 @@ gcloud run deploy "$SERVICE" \
   --project "$PROJECT" \
   --service-account "$SA_EMAIL" \
   --allow-unauthenticated \
-  --env-vars-file env.yaml \
-  --set-env-vars "NAKSHA_JOB=$JOB_PATH" \
+  --env-vars-file "$SERVICE_ENV_FILE" \
   --cpu 1 --memory 512Mi \
   --min-instances 0 --max-instances 2
 
