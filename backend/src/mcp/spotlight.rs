@@ -83,6 +83,22 @@ pub fn snippet_from(text: &str, query: &str, words: usize) -> String {
 const FLATTEN: &str = r#"(SELECT string_agg(v #>> '{}', ' ')
      FROM jsonb_array_elements(jsonb_path_query_array({col}::jsonb, '$.** ? (@.type() == "string")')) v)"#;
 
+/// The same walk, but collecting field NAMES instead of values.
+///
+/// A blueprint's keys are content, not schema furniture: `non_goals`,
+/// `do_not_build`, `stop_if`, `build_order`. An agent asking "what are the
+/// non-goals?" is naming a key, and indexing values alone made the section that is
+/// literally about them unfindable.
+///
+/// `.keyvalue()` errors on anything that is not an object, so the type filter is
+/// load-bearing rather than an optimisation — `$.**.keyvalue()` fails outright the
+/// moment the JSON contains an array or a scalar, which every section does.
+///
+/// Underscores split under the default parser (`non_goals` → `non`, `goal`), so
+/// natural phrasing matches without the keys needing to be humanised first.
+const FLATTEN_KEYS: &str = r#"(SELECT string_agg(v #>> '{}', ' ')
+     FROM jsonb_array_elements(jsonb_path_query_array({col}::jsonb, '$.** ? (@.type() == "object").keyvalue().key')) v)"#;
+
 pub async fn lexical(
     db: &sqlx::PgPool,
     project_id: &str,
@@ -102,24 +118,39 @@ pub async fn lexical(
           ORDER BY revision DESC LIMIT 1
         ),
         docs AS (
-          SELECT 'section'::text AS kind, key AS ref, {flat_section} AS txt FROM latest_sections
+          -- The section's own key joins its field names in the matched text: an
+          -- agent searching "decision spine" is naming the section, and the key
+          -- lives in a column rather than inside the JSON, so the flattener never
+          -- saw it.
+          SELECT 'section'::text AS kind, key AS ref,
+                 {flat_section} AS txt, key || ' ' || {keys_section} AS keys
+            FROM latest_sections
           UNION ALL
-          SELECT 'answer'::text, seq::text, coalesce(question,'') || ' ' || {flat_answer}
+          SELECT 'answer'::text, seq::text,
+                 coalesce(question,'') || ' ' || {flat_answer}, {keys_answer}
             FROM research_answers WHERE project_id = $1
           UNION ALL
-          SELECT 'plan'::text, 'plan', {flat_plan} FROM latest_plan
+          SELECT 'plan'::text, 'plan', {flat_plan}, {keys_plan} FROM latest_plan
         )
         SELECT kind, ref, txt,
-               ts_rank(to_tsvector('english', txt), websearch_to_tsquery('english', $2)) AS rank
+               ts_rank(to_tsvector('english', txt || ' ' || coalesce(keys,'')),
+                       websearch_to_tsquery('english', $2)) AS rank
         FROM docs
         WHERE txt IS NOT NULL
-          AND to_tsvector('english', txt) @@ websearch_to_tsquery('english', $2)
+          AND to_tsvector('english', txt || ' ' || coalesce(keys,''))
+              @@ websearch_to_tsquery('english', $2)
         ORDER BY rank DESC
         LIMIT $3
         "#,
+        // Two different texts on purpose: keys are matched against but never shown.
+        // `txt` alone feeds the snippet, because a snippet made of field names is
+        // unreadable noise — keys are for finding, values are for reading.
         flat_section = FLATTEN.replace("{col}", "content"),
         flat_answer = FLATTEN.replace("{col}", "answer"),
         flat_plan = FLATTEN.replace("{col}", "plan"),
+        keys_section = FLATTEN_KEYS.replace("{col}", "content"),
+        keys_answer = FLATTEN_KEYS.replace("{col}", "answer"),
+        keys_plan = FLATTEN_KEYS.replace("{col}", "plan"),
     );
 
     let rows = sqlx::query(&sql)
@@ -326,5 +357,81 @@ mod tests {
         let one: Vec<String> = fuse(build(), 10).into_iter().map(|(h, _)| h.locator).collect();
         let two: Vec<String> = fuse(build(), 10).into_iter().map(|(h, _)| h.locator).collect();
         assert_eq!(one, two, "ties must break deterministically or tests flake");
+    }
+
+    async fn pool() -> Option<sqlx::PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.ok()
+    }
+
+    /// A blueprint's field NAMES carry meaning — `non_goals`, `do_not_build`,
+    /// `stop_if`. An agent asking "what are the non-goals?" is naming a key, and
+    /// before this the flattener extracted string values only, so the section that
+    /// was literally about them could not be found lexically.
+    ///
+    /// The fixture keeps keys and values disjoint on purpose: nothing in the values
+    /// contains the key words, so a hit can only be explained by keys being indexed.
+    #[tokio::test]
+    async fn a_section_is_findable_by_its_field_names_not_only_its_values() {
+        let Some(db) = pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let project_id = format!("test-{}", uuid::Uuid::new_v4());
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO projects (id, created_at, form) VALUES ($1, $2, '{}')")
+            .bind(&project_id)
+            .bind(&now)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sections (id, project_id, key, seq, revision, status, content, created_at)
+             VALUES ($1, $2, 'decision_spine', 3, 1, 'done', $3, $4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&project_id)
+        .bind(r#"{"zqmarker_fieldname":["a quiet sentence about otters"],"nested":[{"zqdeep_keyname":"more otters"}]}"#)
+        .bind(&now)
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let top = lexical(&db, &project_id, "zqmarker fieldname", 5).await.unwrap();
+        assert_eq!(top.len(), 1, "a top-level field name must be searchable");
+        assert_eq!(top[0].locator, "section:decision_spine");
+
+        let nested = lexical(&db, &project_id, "zqdeep keyname", 5).await.unwrap();
+        assert_eq!(nested.len(), 1, "a field name nested inside an array of objects must be searchable too");
+
+        // Keys are for finding; values are for reading. A snippet made of field
+        // names would be unreadable noise, so the snippet must still come from the
+        // prose the section actually contains.
+        // The section's own key is an identifier a user will search by name.
+        let by_key = lexical(&db, &project_id, "decision spine", 5).await.unwrap();
+        assert_eq!(by_key.len(), 1, "a section must be findable by its own key");
+        assert_eq!(by_key[0].locator, "section:decision_spine");
+
+        let by_value = lexical(&db, &project_id, "otters", 5).await.unwrap();
+        assert_eq!(by_value.len(), 1, "values remain searchable");
+        assert!(
+            by_value[0].snippet.contains("otters"),
+            "snippet comes from values: {:?}",
+            by_value[0].snippet
+        );
+        assert!(
+            !by_value[0].snippet.contains("zqmarker_fieldname"),
+            "field names must not leak into the snippet: {:?}",
+            by_value[0].snippet
+        );
+
+        for t in ["sections", "projects"] {
+            let col = if t == "projects" { "id" } else { "project_id" };
+            sqlx::query(&format!("DELETE FROM {t} WHERE {col} = $1"))
+                .bind(&project_id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
     }
 }
