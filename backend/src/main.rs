@@ -5,6 +5,7 @@ mod db;
 mod embedder;
 mod gate;
 mod llm;
+mod mcp;
 mod research;
 mod runs;
 mod sections;
@@ -99,6 +100,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/chunks/{chunk_id}", get(get_chunk))
         .layer(axum::middleware::from_fn(require_token))
         .route("/health", get(|| async { "ok" }))
+        // Merged outside the token gate deliberately: an MCP client presents its own
+        // credential in the same Bearer slot, and /mcp carries its project id in the
+        // JSON-RPC body rather than in the URL path.
+        .merge(mcp::router())
         .with_state(state);
 
     // 0.0.0.0 and $PORT because Cloud Run routes to the container's port and health-checks
