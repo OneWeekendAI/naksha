@@ -1,7 +1,31 @@
 "use client";
 
 import { useState } from "react";
-import type { SectionRow } from "@/lib/api";
+import type { SectionContent } from "@/lib/api";
+
+/* ------------------------------------------------------------------ *
+ * What this renderer actually reads off a section.
+ *
+ * An owner's `SectionRow` satisfies it, and so does a section from the
+ * public `/shared/{token}` payload — which deliberately carries no
+ * revision number, no lock stamps and no error, because a shared
+ * blueprint is the conclusion rather than the working.
+ *
+ * Widening the prop here rather than forking a second renderer for the
+ * public page is the whole point: two renderers drift, and the drift
+ * shows up as a stranger reading a section the owner does not recognise.
+ * The only rendering difference is the `rev N` stamp, which is omitted
+ * when there is no revision to state — inventing one would be a fact the
+ * payload never carried.
+ * ------------------------------------------------------------------ */
+export type ViewableSection = {
+  key: string;
+  title: string;
+  content: SectionContent;
+  revision?: number;
+  status?: "done" | "failed";
+  error?: string | null;
+};
 
 /* ------------------------------------------------------------------ *
  * Renders a written section generically from its JSON, so adding a new
@@ -443,11 +467,14 @@ export type Honesty = {
 
 const EMPTY_HONESTY: Honesty = { cited: 0, reasoned: 0, measured: 0, open: 0, total: 0, sections: 0 };
 
-export function honestyOf(rows: SectionRow[]): Honesty {
+export function honestyOf(rows: ViewableSection[]): Honesty {
   const out = { ...EMPTY_HONESTY };
 
   for (const row of rows) {
-    if (row.status !== "done") continue;
+    // A failed section makes no claims. A section with no status at all is a
+    // public shared one, which the backend only ever emits for a finished
+    // blueprint — so absent means done, not unknown.
+    if (row.status && row.status !== "done") continue;
     const { gaps, ...rest } = row.content;
     const entries = Object.entries(rest).filter(([k]) => !(OWNED_ELSEWHERE[row.key] ?? []).includes(k));
     const claims = entries
@@ -483,6 +510,44 @@ export function honestyOf(rows: SectionRow[]): Honesty {
 
 export function pct(n: number, total: number): number {
   return total === 0 ? 0 : Math.round((n / total) * 100);
+}
+
+/** One line saying how much of this blueprint is evidence and how much is
+ *  reasoning.
+ *
+ *  Not a score, and deliberately not framed as one — a high cited share on a
+ *  well-documented market is easy, and a low one on a niche nobody has written
+ *  about is honest rather than bad. It is a disclosure.
+ *
+ *  Lives here rather than in `blueprint.tsx` because the public shared page
+ *  carries the same meter, and `blueprint.tsx` is a hosted, skip-worktree'd
+ *  file a self-hoster's checkout may not match. Beside `honestyOf` and `pct`,
+ *  which it already consumes. */
+export function Meter({ h }: { h: Honesty }) {
+  const parts = [
+    { key: "cited", n: h.cited, label: "cited from research", color: "var(--ok)" },
+    { key: "reasoned", n: h.reasoned, label: "reasoned", color: "var(--warn)" },
+    { key: "measured", n: h.measured, label: "measured", color: "var(--info)" },
+    { key: "open", n: h.open, label: "open questions", color: "var(--muted)" },
+  ].filter((p) => p.n > 0);
+
+  return (
+    <div className="mt-5 max-w-2xl">
+      <div className="flex h-1 w-full overflow-hidden" role="img" aria-label="provenance of this blueprint">
+        {parts.map((p) => (
+          <span key={p.key} style={{ width: `${pct(p.n, h.total)}%`, background: p.color }} />
+        ))}
+      </div>
+      <p className="stamp mt-2 flex flex-wrap gap-x-4 gap-y-1">
+        {parts.map((p) => (
+          <span key={p.key} className="flex items-center gap-1.5">
+            <span className="inline-block h-1.5 w-1.5" style={{ background: p.color }} aria-hidden />
+            {pct(p.n, h.total)}% {p.label}
+          </span>
+        ))}
+      </p>
+    </div>
+  );
 }
 
 const VERDICT_COLOR: Record<string, string> = {
@@ -954,7 +1019,7 @@ function Field({ k, v, sec }: { k: string; v: unknown; sec?: string }) {
   );
 }
 
-export function SectionView({ row }: { row: SectionRow }) {
+export function SectionView({ row }: { row: ViewableSection }) {
   if (row.status === "failed") {
     return (
       <div className="border border-[var(--bad)] bg-[var(--bad-wash)] p-4">
@@ -988,7 +1053,7 @@ export function SectionView({ row }: { row: SectionRow }) {
           citing. "0 from research" over it would read as a shortfall rather than as
           the design. */}
       <div className="stamp mb-6 flex flex-wrap gap-x-5 gap-y-1">
-        <span>rev {row.revision}</span>
+        {typeof row.revision === "number" && <span>rev {row.revision}</span>}
         {rows.some((e) => "support" in e || "confidence" in e) && (
           <span style={{ color: "var(--ok)" }}>{corpusCount} cited</span>
         )}
